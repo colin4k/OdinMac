@@ -1,0 +1,39 @@
+name: Native CDC validation
+on:
+  push:
+    branches: [feature/native-cdc-transport]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check architecture and dependencies
+        run: |
+          test "$(uname -m)" = arm64
+          brew install libusb lz4
+          python3 -m venv .build/venv
+          .build/venv/bin/python -m pip install --require-hashes -r tools/probe/requirements.txt
+      - name: Exercise Python and C++ independently over pseudo terminals
+        run: |
+          .build/venv/bin/python -B tools/probe/test_probe.py
+          bash scripts/build-heimdall.sh --pty-test
+      - name: Build Apple Silicon app and installer
+        run: |
+          bash scripts/build-pkg.sh
+          test "$(OdinMac.app/Contents/Resources/heimdall cdc version)" = odinmac-cdc/1
+          codesign --verify --deep --strict OdinMac.app
+          ditto -c -k --keepParent OdinMac.app releases/OdinMac-CDC-arm64.zip
+          shasum -a 256 releases/*.zip releases/*.pkg > releases/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OdinMac-CDC-arm64
+          path: |
+            releases/*.zip
+            releases/*.pkg
+            releases/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
