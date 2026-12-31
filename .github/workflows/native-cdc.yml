@@ -42,6 +42,7 @@ jobs:
         run: |
           .build/venv/bin/python -B tools/probe/test_probe.py
           .build/venv/bin/python -B tools/probe/test_stock.py
+          ODINMAC_ENGINE_SMOKE=1 .build/venv/bin/python -B tools/probe/test_mac_restore.py
           bash scripts/build-heimdall.sh --pty-test
       - name: Build Apple Silicon app and installer
         run: |

@@ -132,3 +132,22 @@ python3 -m venv .build/test-env
 ```
 
 原生模拟测试构建使用专有编译开关，测试脚本拒绝生产二进制。测试设备为本机伪终端，固件为合成字节。生产二进制不读取测试串口环境变量。独立 Python 测试不接触平板。模拟测试无法覆盖 Apple USB 驱动、平板端响应时序和真实闪存。
+
+## SM-T970 CHN DVK5 在 Mac 上的恢复检查
+
+第二套引擎先通过仓库内的命令行入口接入。无需重编 SwiftUI 或 Heimdall。原生 CDC、Legacy USB 和独立 Python Probe 保持不变。此入口不会调用刷写或擦除命令。
+
+```bash
+python3 -B tools/probe/mac_restore.py /path/to/device.pit /path/to/t970-firmware
+```
+
+- 固件目录需保留完整的 AP、BL、CSC、HOME_CSC 四个原版 tar.md5。两个 CSC 分开分析。不会修改或解压到固件目录。
+- 脚本下载 [samloader-rs 3.0.0](https://github.com/topjohnwu/samloader-rs/releases/tag/3.0.0) 的 macOS Universal ZIP，按固定 SHA-256 校验，再检查可执行文件签名完整性。在临时目录执行，退出后清理。需要联网下载工具，固件检查在本机完成。发行包使用临时签名，不代表三星认证。
+- 通过实际 CLI 的 `print-pit --file` 对照所有条目的 ID、分区名和文件名，调用 `verify-md5` 检查全部原版包。随后由 Python 根据上游文件名规则估算候选 ID，比较两种组合可能提交的目标。比较不涵盖同名镜像内容、容量、厂商签名、设备防回滚或引导副本状态。
+- 如需测试第二引擎的串口连接，使用已装 pyserial 的 Python 并追加 `--vcom`。出现提示后，在没有写入任务时重新进入下载模式，只连接一台平板。脚本只运行一次 `dump-pit --no-reboot` 并逐字节核对已存的设备 PIT。VCOM 使用上游自己的串口初始化，不能从原生 CDC 的成功推断 VCOM 也能成功。超时后停止，不自动重试或切换。再次通信前重新进入下载模式。
+
+### 为什么不能直接使用普通 CSC 试刷
+
+- 3.0.0 [索引 TAR 时](https://github.com/topjohnwu/samloader-rs/blob/f7cc0e4020e0f1cab00f89e5a4375eebf6c57ed2/odin/src/firmware/package.rs#L190-L240)收集首个 PIT。[准备阶段](https://github.com/topjohnwu/samloader-rs/blob/f7cc0e4020e0f1cab00f89e5a4375eebf6c57ed2/odin/src/flash.rs#L262-L266)会采用它，[执行阶段](https://github.com/topjohnwu/samloader-rs/blob/f7cc0e4020e0f1cab00f89e5a4375eebf6c57ed2/odin/src/flash.rs#L542-L567)先下发再读回。因此省略 `--pit` 仍可能写入 PIT。不能凭 HOME_CSC 的名称推断里面没有 PIT，也不能把它当作清除数据的 CSC。
+- 普通完整包按[文件名首项](https://github.com/topjohnwu/samloader-rs/blob/f7cc0e4020e0f1cab00f89e5a4375eebf6c57ed2/pit/src/lib.rs#L314-L318)匹配，再按[目标 ID 保留最后来源](https://github.com/topjohnwu/samloader-rs/blob/f7cc0e4020e0f1cab00f89e5a4375eebf6c57ed2/odin/src/flash.rs#L590-L627)。若清单允许这两个文件且设备 PIT 顺序不变，T970 样本的 XBL 和 XBL_CONFIG 预计会选择 38、39。条目调序后可能变成 40、41。[传输命令](https://github.com/topjohnwu/samloader-rs/blob/f7cc0e4020e0f1cab00f89e5a4375eebf6c57ed2/odin/src/protocol.rs#L196-L220)包含分区 ID，没有额外发送 file_offset。未知三星设备端是否同步另一副本。不要手选一组或强制双写。
+- 本地测试使用合成文件。运行 `python3 -B tools/probe/test_mac_restore.py`。macOS 下设置 `ODINMAC_ENGINE_SMOKE=1` 额外下载固定发行包并在合成数据上运行真实 CLI，测试不会连接平板。
