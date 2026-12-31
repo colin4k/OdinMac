@@ -4,6 +4,9 @@
 fn odinmac_xbl_transport() {
     // Sparse fixture: only these rows describe the observed duplicate layout.
     // Boot, USERDATA and other marker rows are synthetic.
+    // lz4_compress uses its own executor to parse each frame header.
+    let (xbl, _) = lz4_compress(&[1u8; 4096]);
+    let (config, _) = lz4_compress(&[2u8; 4096]);
     for (reverse, csc, skip) in [
         (false, true, false),
         (true, true, false),
@@ -51,8 +54,6 @@ fn odinmac_xbl_transport() {
             let session = mock_session(backend).await;
             assert_eq!(session.bootloader_protocol_version(), 2);
             assert!(session.is_lz4_supported());
-            let (xbl, _) = lz4_compress(&[1u8; 4096]);
-            let (config, _) = lz4_compress(&[2u8; 4096]);
             let bl = build_tar(&[
                 ("xbl.elf.lz4", &xbl), ("xbl_config.elf.lz4", &config),
                 ("vbmeta.img", b"BL marker"),
