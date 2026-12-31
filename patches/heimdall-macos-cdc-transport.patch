@@ -1,5 +1,5 @@
 diff --git a/heimdall/source/BridgeManager.cpp b/heimdall/source/BridgeManager.cpp
-index 7eb56aa..4638266 100644
+index 7eb56aa..3d04114 100644
 --- a/heimdall/source/BridgeManager.cpp
 +++ b/heimdall/source/BridgeManager.cpp
 @@ -19,8 +19,9 @@
@@ -68,9 +68,9 @@ index 7eb56aa..4638266 100644
  
  	Interface::Print("\nSome devices may take up to 2 minutes to respond.\nPlease be patient!\n\n");
 -	Sleep(3000); // Give the user time to read the message.
-+	#ifndef ODIN_CDC_PTY_TEST
++#ifndef ODIN_CDC_PTY_TEST
 +	Sleep(3000);
-+#endif // Give the user time to read the message.
++#endif
  
  	if (deviceDefaultPacketSize != 0) // 0 means changing the packet size is not supported.
  	{
@@ -100,7 +100,7 @@ index 7eb56aa..4638266 100644
  	packet->SetReceivedSize(receivedSize);
  
  	bool unpacked = packet->Unpack();
-+	if (cdc && receivedSize == 8)
++	if (cdc && !packet->IsSizeVariable() && receivedSize == 8)
 +	{
 +		const unsigned char *p = packet->GetData();
 +		if ((p[0] == 0x67 || p[0] == 0x66) && (p[4] || p[5] || p[6] || p[7]))
@@ -198,7 +198,7 @@ index 7eb56aa..4638266 100644
  
  			if (!success)
  			{
-@@ -1113,17 +1146,19 @@ bool BridgeManager::SendFile(FILE *file, unsigned int destination, unsigned int
+@@ -1113,54 +1146,19 @@ bool BridgeManager::SendFile(FILE *file, unsigned int destination, unsigned int
  
  			// Response
  			SendFilePartResponse *sendFilePartResponse = new SendFilePartResponse();
@@ -213,12 +213,49 @@ index 7eb56aa..4638266 100644
  				Interface::PrintErrorSameLine("\n");
  				Interface::PrintError("Failed to receive file part response!\n");
  
-+				// Never replay or advance the file after an ambiguous CDC ACK.
-+				if (cdc) return false;
- 				for (int retry = 0; retry < 4; retry++)
- 				{
- 					Interface::PrintErrorSameLine("\n");
- 					Interface::PrintError("Retrying...");
+-				for (int retry = 0; retry < 4; retry++)
+-				{
+-					Interface::PrintErrorSameLine("\n");
+-					Interface::PrintError("Retrying...");
+-
+-					// Send
+-					sendFilePartPacket = new SendFilePartPacket(file, fileTransferPacketSize);
+-					success = SendPacket(sendFilePartPacket, kDefaultTimeoutSend, sendEmptyTransferFlags);
+-					delete sendFilePartPacket;
+-
+-					if (!success)
+-					{
+-						Interface::PrintErrorSameLine("\n");
+-						Interface::PrintError("Failed to send file part packet!\n");
+-						return (false);
+-					}
+-
+-					// Response
+-					sendFilePartResponse = new SendFilePartResponse();
+-					success = ReceivePacket(sendFilePartResponse);
+-					unsigned int receivedPartIndex = sendFilePartResponse->GetPartIndex();
+-
+-					delete sendFilePartResponse;
+-
+-					if (receivedPartIndex != filePartIndex)
+-					{
+-						Interface::PrintErrorSameLine("\n");
+-						Interface::PrintError("Expected file part index: %d Received: %d\n", filePartIndex, receivedPartIndex);
+-						return (false);
+-					}
+-
+-					if (success)
+-						break;
+-				}
+-
+-				if (!success)
+-					return (false);
++				// The file cursor has advanced. Never replay the wrong block.
++				return false;
+ 			}
+ 
+ 			if (receivedPartIndex != filePartIndex)
+ 			{
 diff --git a/heimdall/source/BridgeManager.h b/heimdall/source/BridgeManager.h
 index c1d293d..6622189 100644
 --- a/heimdall/source/BridgeManager.h

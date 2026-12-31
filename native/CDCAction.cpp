@@ -161,6 +161,7 @@ int Heimdall::RunCDC(int argc, char **argv) {
     if (bridge.Initialise(false) != BridgeManager::kInitialiseSucceeded)
         return fail("No LOKE. Re-enter Download Mode before testing again.");
     puts("CDC ODIN -> LOKE");
+    if (!port.quiet()) return fail("Extra data after handshake.");
     if (mode != "handshake") {
         if (!bridge.BeginSession()) return fail("Begin session failed.");
         if (writeMode || dump) {

@@ -4,7 +4,8 @@
 #include <cstring>
 #include <cerrno>
 #include <fcntl.h>
-#include <poll.h>
+#include <sys/select.h>
+#include <cstdlib>
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
@@ -76,7 +77,7 @@ bool CDCTransport::connect(const std::string &path) {
     fd = open(path.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK | O_NOFOLLOW);
     if (fd < 0) { perror("CDC open"); return false; }
     termios t;
-    if (!isatty(fd) || ioctl(fd, TIOCEXCL) < 0 || tcgetattr(fd, &t) != 0) {
+    if (fd >= FD_SETSIZE || !isatty(fd) || ioctl(fd, TIOCEXCL) < 0 || tcgetattr(fd, &t) != 0) {
         perror("CDC exclusive access"); return false;
     }
     cfmakeraw(&t);
@@ -117,10 +118,15 @@ bool CDCTransport::transfer(unsigned char *data, int size, int timeout, bool tx)
     int done = 0;
     while (done < size) {
         auto left = duration_cast<milliseconds>(end - steady_clock::now()).count();
-        pollfd item = {fd, static_cast<short>(tx ? POLLOUT : POLLIN), 0};
-        int n = left > 0 ? poll(&item, 1, (int)left) : 0;
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(fd, &fds);
+        timeval limit = {};
+        limit.tv_sec = left / 1000;
+        limit.tv_usec = (left % 1000) * 1000;
+        int n = left > 0 ? select(fd+1, tx ? nullptr : &fds, tx ? &fds : nullptr, nullptr, &limit) : 0;
         if (n < 0 && errno == EINTR) continue;
-        if (n <= 0 || (item.revents & (POLLERR | POLLNVAL | POLLHUP))) {
+        if (n <= 0) {
             fprintf(stderr,"CDC %s %s (%d/%d bytes)\n",tx ? "TX" : "RX",
                     n == 0 ? "timeout" : "disconnected", done, size);
             return false;
@@ -135,11 +141,12 @@ bool CDCTransport::transfer(unsigned char *data, int size, int timeout, bool tx)
 
 bool CDCTransport::send(unsigned char *data, int n, int timeout) const {
     if (!n) return true;
-    return quiet() && transfer(data, n, timeout < 10000 ? 10000 : timeout, true);
+    return (n == 4 || quiet()) && transfer(data, n, timeout < 10000 ? 10000 : timeout, true);
 }
 
 int CDCTransport::receive(unsigned char *data, int n, int timeout) const {
     if (!n) return 0;
-    if (!transfer(data, n, timeout < 10000 ? 10000 : timeout, false)) return -1;
+    const int deadline = n == 4 ? 5000 : (timeout < 10000 ? 10000 : timeout);
+    if (!transfer(data, n, deadline, false)) return -1;
     return n;
 }

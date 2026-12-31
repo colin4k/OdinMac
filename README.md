@@ -1,3 +1,7 @@
+> **Native CDC experimental branch** · [Mac setup and read-only validation / 中文说明](docs/native-cdc.md) · [Independent Python Probe](tools/probe/README.md)
+>
+> Build from this branch or use its Actions artifact. Upstream releases and the original vendored binary do not include CDC. For a first test, select Native CDC → PIT → Read PIT on a fresh Download Mode session. Do not test connectivity with Start Flash. CDC writing is experimental and has no hardware validation or readback.
+
 # OdinMac
 
 <p align="center">
@@ -238,13 +242,14 @@ xcode-select --install
 Clone and build:
 
 ```bash
-git clone https://github.com/h4rithd/OdinMac.git
+git clone --branch feature/native-cdc-transport https://github.com/colin4k/OdinMac.git
 cd OdinMac
+brew install libusb lz4
 ./build.sh
 open OdinMac.app
 ```
 
-`build.sh` compiles the Swift sources, bundles the vendored Heimdall engine and
+`build.sh` compiles the Swift sources, bundles the patched Heimdall engine and
 app icon, assembles `OdinMac.app`, and ad-hoc signs the result.
 
 Create a release ZIP and `.pkg` installer:

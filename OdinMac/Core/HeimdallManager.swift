@@ -10,8 +10,7 @@ enum OdinTransport: String, CaseIterable {
 /// engine) as a subprocess. All device I/O goes through Heimdall, so OdinMac
 /// never speaks the raw Odin protocol itself. That is what keeps flashing safe.
 ///
-/// All mutable state (`current`, `isBusy`) is mutated only on `queue`, so the
-/// type is safe to share across actors.
+/// The serial queue orders transactions. The lock permits cancellation from the UI.
 final class HeimdallManager: @unchecked Sendable {
 
     enum HeimdallError: LocalizedError {

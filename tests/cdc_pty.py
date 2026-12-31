@@ -142,6 +142,22 @@ class Native(unittest.TestCase):
         self.step(frame(102,0),ack(102))
         self.step(frame(102,2,2*K),ack(102))
 
+    def test_device_error_no_retry(self):
+        self.file_start()
+        self.step(self.payload[:K],ack(255,1))
+        self.finish(False)
+
+    def test_invalid_magic(self):
+        self.start("download-pit",self.out)
+        self.begin()
+        self.dump(bytes(4)+table()[4:])
+        self.finish(False)
+        self.assertFalse(self.out.exists())
+
+    def test_reject_unknown_mapping(self):
+        self.start("check",self.pit,"TEST1",self.image)
+        self.finish(False)
+
     def test_ack_mismatch_no_retry(self):
         self.file_start()
         self.step(self.payload[:K],ack(0,1))

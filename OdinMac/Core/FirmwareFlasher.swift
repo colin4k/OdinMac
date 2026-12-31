@@ -75,14 +75,13 @@ final class FirmwareFlasher: ObservableObject {
         pitTable = nil
         task = Task {
             do {
-                if transport != .legacy && unsafeOptions {
+                if (transport != .legacy || dryRun) && unsafeOptions {
                     throw FlashError.unsafePlan("Select Legacy USB and disable Re-partition and NAND Erase before switching transports.")
                 }
                 var backend = OdinTransport.native
                 if !dryRun { backend = try await heimdall.resolve(transport) }
                 try Task.checkCancellation()
                 if backend == .native {
-                    guard !unsafeOptions else { throw FlashError.unsafePlan("Disable Re-partition and NAND Erase for CDC.") }
                     try await performNative(slots: slots, dryRun: dryRun)
                 } else {
                     guard transport == .legacy else {

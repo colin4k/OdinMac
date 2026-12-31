@@ -1,5 +1,5 @@
 #!/bin/bash
-# Rebuilds the bundled Heimdall CLI from source and vendors it into the repo.
+# Rebuilds the bundled Heimdall CLI from source and stages it under .build.
 #
 # OdinMac uses the proven, open-source Heimdall engine (libusb-based, no kext)
 # to talk to Samsung devices in Download Mode. The prebuilt heimdall-suite cask
@@ -28,7 +28,8 @@ fi
 
 echo "==> Cloning Heimdall source..."
 rm -rf "$SRC_DIR"
-git clone --depth 1 "$HEIMDALL_REPO" "$SRC_DIR"
+git init -q "$SRC_DIR"
+git -C "$SRC_DIR" remote add origin "$HEIMDALL_REPO"
 git -C "$SRC_DIR" fetch --depth 1 origin "$HEIMDALL_COMMIT"
 git -C "$SRC_DIR" checkout --detach "$HEIMDALL_COMMIT"
 git -C "$SRC_DIR" apply "$ODINMAC_PATCH"
