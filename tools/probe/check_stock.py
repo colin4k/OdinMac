@@ -147,7 +147,8 @@ def vbmeta_info(archive, entry, slot, name):
 def candidate(index, entry):
     return dict(index=index, **{k:entry[k] for k in (
         "partition", "identifier", "binary_type", "device_type", "attributes",
-        "update_attributes", "block_size_or_offset", "block_count", "flash_file")})
+        "update_attributes", "block_size_or_offset", "block_count", "flash_file",
+        "file_offset", "file_size", "fota_file")})
 
 
 def inspect(files, raw, data):
@@ -216,6 +217,7 @@ def inspect(files, raw, data):
         candidates.append((source, hits, reasons))
 
     for source, hits, reasons in candidates:
+        valid_single_target = len(hits) == 1 and not reasons
         if len(hits) == 1:
             part, pid = hits[0]["partition"], hits[0]["identifier"]
             if name_sources[part] > 1:
@@ -223,7 +225,8 @@ def inspect(files, raw, data):
             if id_sources[pid] > 1:
                 reasons.append(f"多个镜像使用 ID {pid}")
         if reasons:
-            conflicts.append(dict(**source, reasons=reasons, candidates=hits))
+            conflicts.append(dict(**source, reasons=reasons, candidates=hits,
+                                  only_source_collision=valid_single_target))
             issues.append(f"{source['slot']} {source['file']} " + "，".join(reasons))
         else:
             mapped.append(dict(**source, partition=part, id=pid))
@@ -250,12 +253,19 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="SM-T970 国行 DVK5 离线分区核对")
     parser.add_argument("pit", type=Path, help="已导出的 device.pit")
     parser.add_argument("folder", nargs="?", help="AP、BL、普通 CSC 所在目录")
+    parser.add_argument("--dry-run", action="store_true", help="离线读取所有镜像，核对包尾 MD5 并汇总未决目标")
     args = parser.parse_args(argv)
     try:
         raw, data = device_pit(args.pit)
         print("设备 PIT", data["count"], "项", data["size"], "字节", data["sha256"])
         files = stock_files(firmware_dir(args.folder))
+        if args.dry_run:
+            from stock_preview import fingerprint, preview, show_preview
+            before = fingerprint(files)
         report = inspect(files, raw, data)
+        if args.dry_run:
+            report["preview"] = preview(files, report, before)
+            report["report_version"] = 3
         output = Path(tempfile.mkdtemp(prefix="stock-", dir=str(args.pit.parent))) / "stock-check.json"
         output.write_text(json.dumps(report, indent=2, ensure_ascii=False)+"\n", encoding="utf-8")
         print("CSC PIT", report["csc_entries"], "项", report["csc_sha256"])
@@ -282,9 +292,11 @@ def main(argv=None):
         print("唯一映射", len(report["mapped"]), "项，问题", len(report["issues"]), "项")
         for line in report["issues"]:
             print(" -", line)
+        if args.dry_run:
+            show_preview(report["preview"])
         print("报告", output)
         print("离线检查不验证固件签名、防回滚版本和分区容量，请勿据此刷写。")
-        return 3 if report["issues"] else 0
+        return 3 if report["issues"] or (args.dry_run and report["preview"]["problems"]) else 0
     except (OSError, ProbeError, tarfile.TarError, ValueError, EOFError) as exc:
         print("停止核对 ·", exc, file=sys.stderr)
         return 1

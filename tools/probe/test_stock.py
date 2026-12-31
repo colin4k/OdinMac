@@ -1,5 +1,6 @@
 """Offline TAR fixtures for the T970 stock inventory."""
 import hashlib
+import json
 from io import BytesIO
 from pathlib import Path
 import struct
@@ -173,6 +174,100 @@ class Stock(unittest.TestCase):
         with patch("check_stock.MAX_VBMETA", 8):
             with self.assertRaises(stock.ProbeError):
                 stock.decode_lz4(frame)
+
+    def preview_fixture(self, different_vbmeta=False, different_tail=False):
+        raw = bytearray(self.raw)
+        for idx, pid, part, file, offset, count in [
+            (40,38,"XBL","xbl.elf",6,1024), (44,40,"XBL","xbl.elf",6,1024),
+            (41,39,"XBL_CONFIG","xbl_config.elf",1030,64),
+            (45,41,"XBL_CONFIG","xbl_config.elf",1030,64),
+            (72,66,"VBMETA","vbmeta.img",9482,16)]:
+            struct.pack_into("<9I32s32s32s",raw,28+idx*132,0,8,pid,1,0,offset,count,
+                             0,0,part.encode(),file.encode(),b"")
+        for idx in range(87):
+            if idx not in (40,41,44,45,72):
+                struct.pack_into("<I",raw,28+idx*132+8,100+idx)
+        raw[11512:12024] = b"S"*512
+        ref = bytes(raw[:12024])
+        if different_tail:
+            raw[12024] = 1
+        self.pit.write_bytes(raw)
+        self.pack("CSC",[("t970.pit",ref), ("cache.img",b"TEST")])
+        self.pack("AP",[("boot.img",b"TEST"), ("vbmeta.img",b"vbmt")] +
+                  [(f"test{i}.img",b"test") for i in range(34)])
+        self.pack("BL",[("abl.img",b"TEST"), ("xbl.elf",b"TEST"),
+                        ("xbl_config.elf",b"TEST"), ("vbmeta.img",b"diff" if different_vbmeta else b"vbmt")])
+        for path in self.files.values():
+            body = path.read_bytes()[:-(32+len(b"  example.tar\n"))]
+            path.write_bytes(body+hashlib.md5(body).hexdigest().encode()+b"  example.tar\n")
+
+    def run_preview(self):
+        with patch("builtins.print"):
+            self.assertEqual(stock.main(["--dry-run",str(self.pit),str(self.folder)]),3)
+        report = json.loads(next(self.folder.glob("stock-*/stock-check.json")).read_text())
+        self.assertEqual(report["report_version"],3)
+        return report
+
+    def test_observed_preview(self):
+        self.preview_fixture()
+        report = self.run_preview()
+        result = report["preview"]
+        self.assertEqual(result["pit"],"device_zero_extension")
+        self.assertEqual(report["pit_diff"]["regions"]["tail"]["count"],4360)
+        self.assertFalse(report["identical_bytes"])
+        self.assertEqual(len(report["issues"]),5)
+        self.assertEqual(len(report["mapped"]),37)
+        self.assertTrue(result["offline_only"])
+        self.assertEqual(result["measured_unique"],38)
+        self.assertEqual(result["measured_bytes"],38*4)
+        self.assertEqual(len(result["images"]),41)
+        self.assertTrue(result["vbmeta_counted_once"])
+        self.assertEqual(result["problems"],[])
+        self.assertEqual(list(result["archive_md5"].values()),["match"]*3)
+        self.assertEqual([[e["identifier"] for e in c["candidates"]]
+                          for c in result["unresolved"]],[[38,40],[39,41]])
+
+    def test_preview_different_vbmeta(self):
+        self.preview_fixture(different_vbmeta=True)
+        result = self.run_preview()["preview"]
+        self.assertFalse(result["vbmeta_counted_once"])
+        self.assertEqual(len(result["unresolved"]),4)
+
+    def test_preview_nonzero_extension(self):
+        self.preview_fixture(different_tail=True)
+        result = self.run_preview()["preview"]
+        self.assertEqual(result["pit"],"different")
+        self.assertTrue(result["problems"])
+
+    def test_preview_corrupt_digest(self):
+        self.preview_fixture()
+        path = self.files["AP"]
+        with path.open("r+b") as f:
+            f.seek(512)
+            f.write(b"Z")
+        path = self.files["BL"]
+        path.write_bytes(path.read_bytes()[:-len(b"  example.tar\n")-32])
+        result = self.run_preview()["preview"]
+        self.assertEqual(result["archive_md5"]["AP"],"mismatch")
+        self.assertEqual(result["archive_md5"]["BL"],"unrecognized")
+        self.assertEqual(len(result["problems"]),2)
+
+    def test_measure_boundaries(self):
+        import stock_preview as preview
+        self.assertEqual(preview.measure(BytesIO(b"x"*(1048576+1)))["transport_chunks_1mib"],2)
+        with patch("stock_preview.MAX_IMAGE",16), self.assertRaises(stock.ProbeError):
+            preview.measure(BytesIO(b"x"*17))
+
+    @unittest.skipUnless(stock.shutil.which("lz4"), "requires lz4")
+    def test_preview_stream(self):
+        import stock_preview as preview
+        frame = bytes.fromhex("04224d1868400b00000000000000580b000080746573742d76626d65746100000000")
+        self.assertEqual(preview.measure_member(BytesIO(frame),True)["image_sha256"],
+                         hashlib.sha256(b"test-vbmeta").hexdigest())
+        with self.assertRaises(stock.ProbeError):
+            preview.measure_member(BytesIO(frame[:12]),True)
+        with patch("stock_preview.MAX_IMAGE",5), self.assertRaises(stock.ProbeError):
+            preview.measure_member(BytesIO(frame),True)
 
     def test_unknown_image(self):
         self.pack("AP",[("boot.img",b"stub"), ("other.img",b"stub")])
