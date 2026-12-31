@@ -53,11 +53,13 @@ def verify_csc(path, build):
 def fetch(binary, build, directory):
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
-    if any(p.is_symlink() for p in directory.rglob("*")):
+    if directory.is_symlink() or any(p.is_symlink() for p in directory.rglob("*")):
         raise ProbeError("下载目录内含符号链接，停止。")
     existing = list(directory.rglob("*.tar.md5"))
     version = None
     if not existing:
+        if binary is None:
+            raise ProbeError("CSC 缓存已改变，请重新运行。")
         version = resolve_version(binary, build)
         print(f"仅请求 {MODEL} {build[0]} {version} 普通 CSC", flush=True)
         subprocess.run([binary, "download", "--model", MODEL, "--region", build[0],

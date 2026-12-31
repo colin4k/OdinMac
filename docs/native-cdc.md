@@ -135,6 +135,8 @@ python3 -m venv .build/test-env
 
 ## SM-T970 CHN DVK5 在 Mac 上的恢复检查
 
+港版 DWB2、DVK3 的 CSC 下载和分区对比见 [SM-T970 国行与港版 PIT 对比](t970-tgy-pit.md)。
+
 第二套引擎先通过仓库内的命令行入口接入。无需重编 SwiftUI 或 Heimdall。原生 CDC、Legacy USB 和独立 Python Probe 保持不变。此入口不会调用刷写或擦除命令。
 
 ```bash

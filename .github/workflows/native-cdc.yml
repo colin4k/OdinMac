@@ -42,6 +42,7 @@ jobs:
         run: |
           .build/venv/bin/python -B tools/probe/test_probe.py
           .build/venv/bin/python -B tools/probe/test_stock.py
+          .build/venv/bin/python -B tools/probe/test_compare_tgy.py
           ODINMAC_ENGINE_SMOKE=1 .build/venv/bin/python -B tools/probe/test_mac_restore.py
           .build/venv/bin/python -B tools/probe/test_restore_t970.py
           bash scripts/build-heimdall.sh --pty-test
