@@ -8,12 +8,12 @@
 # self-contained arm64 binary with no external dylib dependencies.
 #
 # Requirements: git, clang++, and libusb (brew install libusb)
-set -e
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 SRC_DIR="$REPO_ROOT/.build/Heimdall"
-OUT_DIR="$REPO_ROOT/vendor/heimdall"
+OUT_DIR="$REPO_ROOT/.build/cdc-engine"
 HEIMDALL_REPO="https://github.com/Benjamin-Dobell/Heimdall.git"
 HEIMDALL_COMMIT="3997d5cc607e6c603c6e7c0d07e42e9868c62af2"
 ODINMAC_PATCH="$REPO_ROOT/patches/heimdall-use-local-pit.patch"
@@ -34,18 +34,28 @@ git -C "$SRC_DIR" checkout --detach "$HEIMDALL_COMMIT"
 git -C "$SRC_DIR" apply "$ODINMAC_PATCH"
 git -C "$SRC_DIR" apply "$MACOS_DETACH_PATCH"
 git -C "$SRC_DIR" apply "$FLASH_BY_FILENAME_PATCH"
+git -C "$SRC_DIR" apply "$REPO_ROOT/patches/heimdall-macos-cdc-transport.patch"
 COMMIT="$(cd "$SRC_DIR" && git rev-parse HEAD)"
 
 echo "==> Compiling heimdall CLI (static libusb, arm64)..."
 cd "$SRC_DIR"
-clang++ -std=gnu++11 -O2 -w \
-  -I heimdall/source -I libpit/source -I "$LIBUSB_PREFIX/include/libusb-1.0" \
+FLAGS=(-std=gnu++11)
+if [[ "${1:-}" == "--pty-test" ]]; then
+  FLAGS+=(-DODIN_CDC_PTY_TEST)
+fi
+clang++ -O2 -arch arm64 -mmacosx-version-min=13.0 "${FLAGS[@]}" \
+  -I "$REPO_ROOT/native" "$REPO_ROOT"/native/*.cpp -I heimdall/source -I libpit/source -I "$LIBUSB_PREFIX/include/libusb-1.0" \
   heimdall/source/*.cpp libpit/source/libpit.cpp \
   "$LIBUSB_PREFIX/lib/libusb-1.0.a" \
   -framework IOKit -framework CoreFoundation -framework Security -lobjc \
   -o heimdall_bin
 
-echo "==> Vendoring into $OUT_DIR ..."
+if [[ "${1:-}" == "--pty-test" ]]; then
+  python3 "$REPO_ROOT/tests/cdc_pty.py" "$PWD/heimdall_bin"
+  exit 0
+fi
+test "$(./heimdall_bin cdc version)" = "odinmac-cdc/1"
+echo "==> Staging into $OUT_DIR ..."
 mkdir -p "$OUT_DIR"
 cp heimdall_bin "$OUT_DIR/heimdall"
 cp LICENSE "$OUT_DIR/LICENSE"
@@ -67,5 +77,5 @@ Rebuild with \`scripts/build-heimdall.sh\` (requires \`brew install libusb\`).
 EOF
 
 echo ""
-echo "✓ Heimdall $("$OUT_DIR/heimdall" version | head -1) vendored at $OUT_DIR/heimdall"
+echo "✓ Heimdall $("$OUT_DIR/heimdall" version | head -1) staged at $OUT_DIR/heimdall"
 otool -L "$OUT_DIR/heimdall"

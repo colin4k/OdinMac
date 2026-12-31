@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 import Combine
 
 enum FlashState {
@@ -15,6 +16,7 @@ enum FlashState {
 }
 
 enum FlashError: LocalizedError {
+    case unsafePlan(String)
     case noEngine
     case noDevice
     case nothingToFlash
@@ -23,6 +25,7 @@ enum FlashError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
+        case .unsafePlan(let reason): return reason
         case .noEngine:
             return "Heimdall engine missing. Rebuild OdinMac with build.sh."
         case .noDevice:
@@ -60,20 +63,39 @@ final class FirmwareFlasher: ObservableObject {
 
     // MARK: - Flash
 
-    func startFlash(config: FlashConfiguration) {
+    func startFlash(config: FlashConfiguration, transport: OdinTransport, dryRun: Bool = false) {
         guard config.hasAnyFile else { return }
         state = .connecting
         overallProgress = 0
         completedParts = 0
         totalParts = 0
 
+        let slots = config.slots.filter { $0.fileURL != nil }
+        let unsafeOptions = config.repartition || config.nandEraseAll
+        pitTable = nil
         task = Task {
             do {
-                try await performFlash(config: config)
+                if transport != .legacy && unsafeOptions {
+                    throw FlashError.unsafePlan("Select Legacy USB and disable Re-partition and NAND Erase before switching transports.")
+                }
+                var backend = OdinTransport.native
+                if !dryRun { backend = try await heimdall.resolve(transport) }
+                try Task.checkCancellation()
+                if backend == .native {
+                    guard !unsafeOptions else { throw FlashError.unsafePlan("Disable Re-partition and NAND Erase for CDC.") }
+                    try await performNative(slots: slots, dryRun: dryRun)
+                } else {
+                    guard transport == .legacy else {
+                        throw FlashError.unsafePlan("No CDC device. Select Legacy USB explicitly before writing.")
+                    }
+                    log("Legacy USB selected.")
+                    try await performFlash(config: config)
+                }
             } catch is CancellationError {
                 state = .cancelled
                 log("Flash cancelled.", .warning)
             } catch {
+                if Task.isCancelled { state = .cancelled; return }
                 state = .failed(error)
                 log("Flash failed: \(error.localizedDescription)", .error)
             }
@@ -83,8 +105,98 @@ final class FirmwareFlasher: ObservableObject {
     func cancel() {
         heimdall.cancel()
         task?.cancel()
-        state = .cancelled
         log("Cancellation requested. Stopping Heimdall…", .warning)
+    }
+
+    // MARK: - Strict native path
+    // Freeze input URLs before the first await. Dry run never opens the device.
+    private func performNative(slots: [PartitionSlot], dryRun: Bool) async throws {
+        state = .gettingDeviceInfo
+        log(dryRun ? "Offline CDC plan • no device I/O" : "Native CDC • checking firmware")
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var images: [URL] = []
+        let lz4 = locateLZ4()
+        for slot in slots {
+            guard let url = slot.fileURL, slot.fileError == nil,
+                  ["tar", "md5"].contains(url.pathExtension.lowercased()) else {
+                throw FlashError.unsafePlan("CDC requires original TAR archives.")
+            }
+            log("Preparing \(url.lastPathComponent)…")
+            let files = try await Task.detached {
+                try Self.extractArchive(url, into: dir, tag: slot.id, strict: true)
+            }.value
+            try Task.checkCancellation()
+            guard !files.isEmpty else { throw FlashError.extractionFailed(url.lastPathComponent) }
+            images += files.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        }
+        let pits = images.filter { $0.pathExtension.lowercased() == "pit" }
+        guard pits.count == 1, let reference = pits.first else {
+            throw FlashError.unsafePlan("CDC requires exactly one firmware PIT. Check the CSC archive.")
+        }
+        let table = try PITParser.parse(Data(contentsOf: reference))
+        pitTable = table
+        var args = [reference.path]
+        var targets: [String] = []
+        for url in images where url != reference {
+            let compressed = url.pathExtension.lowercased() == "lz4"
+            let raw = compressed ? url.deletingPathExtension() : url
+            let matches = table.entries.filter { $0.flashFileName == raw.lastPathComponent }
+            if matches.isEmpty && ["fota.zip", "meta-data", "metadata.json"].contains(raw.lastPathComponent) {
+                log("Ignored metadata \(raw.lastPathComponent).")
+                continue
+            }
+            guard matches.count == 1, let entry = matches.first,
+                  !entry.partitionName.isEmpty, !targets.contains(entry.partitionName) else {
+                throw FlashError.unsafePlan("Missing, ambiguous or duplicate PIT mapping for \(raw.lastPathComponent).")
+            }
+            if compressed {
+                guard let tool = lz4 else { throw FlashError.compressedNeedsLZ4([url.lastPathComponent]) }
+                guard !FileManager.default.fileExists(atPath: raw.path) else {
+                    throw FlashError.unsafePlan("Duplicate image \(raw.lastPathComponent).")
+                }
+                try await Task.detached {
+                    let process = Process()
+                    process.executableURL = tool
+                    process.arguments = ["-d", "-q", url.path, raw.path]
+                    process.standardError = FileHandle.nullDevice
+                    try process.run()
+                    process.waitUntilExit()
+                    guard process.terminationStatus == 0 else { throw FlashError.extractionFailed(url.lastPathComponent) }
+                }.value
+            }
+            try Task.checkCancellation()
+            args += [entry.partitionName, raw.path]
+            targets.append(entry.partitionName)
+        }
+        guard !targets.isEmpty else { throw FlashError.nothingToFlash }
+        try await heimdall.cdc("check", arguments: args) { [weak self] line in
+            Task { @MainActor in self?.log(line) }
+        }
+        try Task.checkCancellation()
+        if dryRun {
+            log("Dry run passed. Device PIT, image authenticity and capacity are not verified.", .success)
+            state = .idle
+            return
+        }
+        let prompt = NSAlert()
+        prompt.alertStyle = .critical
+        prompt.messageText = "Write \(targets.count) partitions using experimental CDC?"
+        prompt.informativeText = "Unverified on hardware. A failed write can erase data or leave the device unbootable. Confirm the exact model, build and backups. No automatic reboot, readback or transport fallback.\n\n" + targets.joined(separator: ", ")
+        prompt.addButton(withTitle: "Cancel")
+        prompt.addButton(withTitle: "Write partitions")
+        guard prompt.runModal() == .alertSecondButtonReturn else { throw CancellationError() }
+        try Task.checkCancellation()
+        totalParts = targets.count
+        state = .handshaking
+        try await heimdall.cdc("flash", arguments: ["--confirm-experimental-write"] + args) { [weak self] line in
+            Task { @MainActor in self?.handleFlashLine(line) }
+        }
+        try Task.checkCancellation()
+        overallProgress = 1
+        state = .success
+        log("CDC transfer acknowledged. No reboot requested. Readback not verified.", .success)
     }
 
     // MARK: - Pipeline
@@ -112,7 +224,7 @@ final class FirmwareFlasher: ObservableObject {
         for slot in config.slots where slot.fileURL != nil {
             let archive = slot.fileURL!
             log("Extracting \(slot.label): \(archive.lastPathComponent)")
-            extractedFiles += try extractArchive(archive, into: workDir, tag: slot.id)
+            extractedFiles += try Self.extractArchive(archive, into: workDir, tag: slot.id)
         }
 
         // 3. Decide how to map partitions, always within a SINGLE Odin session.
@@ -219,6 +331,10 @@ final class FirmwareFlasher: ObservableObject {
     // MARK: - Heimdall output → progress
 
     private func handleFlashLine(_ line: String) {
+        switch state {
+        case .success, .cancelled, .failed, .idle: return
+        default: break
+        }
         if let range = line.range(of: "Uploading ") {
             currentPartition = String(line[range.upperBound...]).trimmingCharacters(in: .whitespaces)
             state = .flashing(partition: currentPartition, progress: 0)
@@ -274,20 +390,19 @@ final class FirmwareFlasher: ObservableObject {
     /// Extracts a .tar / .tar.md5 archive into `dir/<tag>` and returns the
     /// regular files it produced. (tar stops at the archive EOF marker, so the
     /// trailing MD5 checksum on .tar.md5 files is harmless.)
-    private func extractArchive(_ archive: URL, into dir: URL, tag: String) throws -> [URL] {
+    private nonisolated static func extractArchive(_ archive: URL, into dir: URL, tag: String, strict: Bool = false) throws -> [URL] {
         let dest = dir.appendingPathComponent(tag)
         try FileManager.default.createDirectory(at: dest, withIntermediateDirectories: true)
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
         proc.arguments = ["-xf", archive.path, "-C", dest.path]
-        let errPipe = Pipe()
-        proc.standardError = errPipe
+        proc.standardError = FileHandle.nullDevice
         try proc.run()
         proc.waitUntilExit()
         // Exit code 1 = warnings only (e.g. trailing MD5 checksum on .tar.md5 files).
         // Exit code 2+ indicates a fatal error.
-        guard proc.terminationStatus <= 1 else {
+        guard proc.terminationStatus <= (strict ? 0 : 1) else {
             throw FlashError.extractionFailed(archive.lastPathComponent)
         }
 
@@ -299,6 +414,9 @@ final class FirmwareFlasher: ObservableObject {
             options: [.skipsHiddenFiles]
         ) {
             for case let url as URL in e {
+                if strict, (try url.resourceValues(forKeys: [.isSymbolicLinkKey])).isSymbolicLink == true {
+                    throw FlashError.unsafePlan("Archive contains symlinks.")
+                }
                 if (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
                     result.append(url)
                 }

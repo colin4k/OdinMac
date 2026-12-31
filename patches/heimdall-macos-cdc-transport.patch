@@ -1,0 +1,408 @@
+diff --git a/heimdall/source/BridgeManager.cpp b/heimdall/source/BridgeManager.cpp
+index 7eb56aa..4638266 100644
+--- a/heimdall/source/BridgeManager.cpp
++++ b/heimdall/source/BridgeManager.cpp
+@@ -19,8 +19,9 @@
+  THE SOFTWARE.*/
+ 
+ // C Standard Library
+ #include <cstdio>
++#include "CDCTransport.h"
+ 
+ // libusb
+ #include <libusb.h>
+ 
+@@ -314,16 +315,23 @@ bool BridgeManager::InitialiseProtocol(void)
+ 
+ 	if (!SendBulkTransfer(dataBuffer, 4, 1000))
+ 	{
+ 		Interface::PrintError("Failed to send handshake!");
++		if (cdc) return false;
+ 	}
+ 
+ 	// Expect "LOKE"
+ 	memset(dataBuffer, 0, 7);
+ 
+ 	int dataTransferred = 0;
+ 
+-	int result = libusb_bulk_transfer(deviceHandle, inEndpoint, dataBuffer, 7, &dataTransferred, 1000);
++	int result;
++	if (cdc)
++	{
++		dataTransferred = cdc->receive(dataBuffer, 4, 5000);
++		result = dataTransferred == 4 ? LIBUSB_SUCCESS : LIBUSB_ERROR_IO;
++	}
++	else result = libusb_bulk_transfer(deviceHandle, inEndpoint, dataBuffer, 7, &dataTransferred, 1000);
+ 
+ 	if (result != LIBUSB_SUCCESS)
+ 	{
+ 		if (verbose)
+@@ -349,9 +357,9 @@ bool BridgeManager::InitialiseProtocol(void)
+ 	Interface::PrintError("Protocol initialisation failed!\n\n");
+ 	return (false);
+ }
+ 
+-BridgeManager::BridgeManager(bool verbose)
++BridgeManager::BridgeManager(bool verbose, CDCTransport *transport) : cdc(transport)
+ {
+ 	this->verbose = verbose;
+ 
+ 	libusbContext = nullptr;
+@@ -456,8 +464,9 @@ bool BridgeManager::DetectDevice(void)
+ }
+ 
+ int BridgeManager::Initialise(bool resume)
+ {
++	if (cdc) return (!resume && InitialiseProtocol()) ? kInitialiseSucceeded : kInitialiseFailed;
+ 	Interface::Print("Initialising connection...\n");
+ 
+ 	// Initialise libusb
+ 	int result = libusb_init(&libusbContext);
+@@ -529,11 +538,15 @@ bool BridgeManager::BeginSession(void)
+ 	if (!ReceivePacket(&beginSessionResponse))
+ 		return (false);
+ 
+ 	unsigned int deviceDefaultPacketSize = beginSessionResponse.GetResult();
++	sessionInfo = deviceDefaultPacketSize;
++	if (cdc) Interface::Print("CDC session response 0x%08x\n", sessionInfo);
+ 
+ 	Interface::Print("\nSome devices may take up to 2 minutes to respond.\nPlease be patient!\n\n");
+-	Sleep(3000); // Give the user time to read the message.
++	#ifndef ODIN_CDC_PTY_TEST
++	Sleep(3000);
++#endif // Give the user time to read the message.
+ 
+ 	if (deviceDefaultPacketSize != 0) // 0 means changing the packet size is not supported.
+ 	{
+ 		fileTransferSequenceTimeout = 120000; // 2 minutes!
+@@ -621,8 +634,9 @@ bool BridgeManager::EndSession(bool reboot) const
+ }
+ 
+ bool BridgeManager::SendBulkTransfer(unsigned char *data, int length, int timeout, bool retry) const
+ {
++	if (cdc) return cdc->send(data, length, timeout);
+ 	int dataTransferred;
+ 	int result = libusb_bulk_transfer(deviceHandle, outEndpoint, data, length, &dataTransferred, timeout);
+ 
+ 	if (result != LIBUSB_SUCCESS && retry)
+@@ -658,8 +672,9 @@ bool BridgeManager::SendBulkTransfer(unsigned char *data, int length, int timeou
+ }
+ 
+ int BridgeManager::ReceiveBulkTransfer(unsigned char *data, int length, int timeout, bool retry) const
+ {
++	if (cdc) return cdc->receive(data, length, timeout);
+ 	if (data == nullptr)
+ 	{
+ 		// HACK: It seems WinUSB ignores us when we try to read with length zero.
+ 		static unsigned char dummyData;
+@@ -756,8 +771,16 @@ bool BridgeManager::ReceivePacket(InboundPacket *packet, int timeout, int emptyT
+ 
+ 	packet->SetReceivedSize(receivedSize);
+ 
+ 	bool unpacked = packet->Unpack();
++	if (cdc && receivedSize == 8)
++	{
++		const unsigned char *p = packet->GetData();
++		if ((p[0] == 0x67 || p[0] == 0x66) && (p[4] || p[5] || p[6] || p[7]))
++			unpacked = false;
++		if (!unpacked) Interface::PrintError("CDC unexpected ACK: %02x%02x%02x%02x %02x%02x%02x%02x\n",
++			p[0],p[1],p[2],p[3],p[4],p[5],p[6],p[7]);
++	}
+ 
+ 	if (!unpacked && verbose)
+ 		Interface::PrintError("Failed to unpack received packet.\n");
+ 
+@@ -915,17 +938,22 @@ int BridgeManager::ReceivePitFile(unsigned char **pitBuffer) const
+ 	}
+ 
+ 	PitFileResponse *pitFileResponse = new PitFileResponse();
+ 	success = ReceivePacket(pitFileResponse);
+-	unsigned int fileSize = pitFileResponse->GetFileSize();
++	unsigned int fileSize = success ? pitFileResponse->GetFileSize() : 0;
+ 	delete pitFileResponse;
+ 
+ 	if (!success)
+ 	{
+ 		Interface::PrintError("Failed to receive PIT file size!\n");
+ 		return (0);
+ 	}
+ 
++	if (fileSize < 160 || fileSize > 1024 * 1024)
++	{
++		Interface::PrintError("Invalid PIT length %u.\n", fileSize);
++		return 0;
++	}
+ 	unsigned int transferCount = fileSize / ReceiveFilePartPacket::kDataSize;
+ 	if (fileSize % ReceiveFilePartPacket::kDataSize != 0)
+ 		transferCount++;
+ 
+@@ -946,12 +974,14 @@ int BridgeManager::ReceivePitFile(unsigned char **pitBuffer) const
+ 		}
+ 
+ 		int receiveEmptyTransferFlags = (i == transferCount - 1) ? kEmptyTransferAfter : kEmptyTransferNone;
+ 		
+-		ReceiveFilePartPacket *receiveFilePartPacket = new ReceiveFilePartPacket();
++		unsigned int remaining = fileSize - offset;
++		unsigned int expected = remaining < ReceiveFilePartPacket::kDataSize ? remaining : ReceiveFilePartPacket::kDataSize;
++		ReceiveFilePartPacket *receiveFilePartPacket = new ReceiveFilePartPacket(expected);
+ 		success = ReceivePacket(receiveFilePartPacket, kDefaultTimeoutReceive, receiveEmptyTransferFlags);
+ 
+-		if (!success)
++		if (!success || receiveFilePartPacket->GetReceivedSize() != expected)
+ 		{
+ 			Interface::PrintError("Failed to receive PIT file part #%d!\n", i);
+ 			delete receiveFilePartPacket;
+ 			delete [] buffer;
+@@ -978,8 +1008,9 @@ int BridgeManager::ReceivePitFile(unsigned char **pitBuffer) const
+ 	}
+ 
+ 	pitFileResponse = new PitFileResponse();
+ 	success = ReceivePacket(pitFileResponse);
++	if (cdc && success && pitFileResponse->GetFileSize() != 0) success = false;
+ 	delete pitFileResponse;
+ 
+ 	if (!success)
+ 	{
+@@ -1032,9 +1063,11 @@ bool BridgeManager::SendFile(FILE *file, unsigned int destination, unsigned int
+ 		return (false);
+ 	}
+ 
+ 	FileSeek(file, 0, SEEK_END);
+-	unsigned int fileSize = (unsigned int)FileTell(file);
++	const auto length = FileTell(file);
++	if (length <= 0 || length > (1LL << 36)) return false;
++	const unsigned long long fileSize = length;
+ 	FileRewind(file);
+ 
+ 	ResponsePacket *fileTransferResponse = new ResponsePacket(ResponsePacket::kResponseTypeFileTransfer);
+ 	success = ReceivePacket(fileTransferResponse);
+@@ -1060,9 +1093,9 @@ bool BridgeManager::SendFile(FILE *file, unsigned int destination, unsigned int
+ 		if (partialPacketByteCount != 0)
+ 			lastSequenceSize++;
+ 	}
+ 
+-	unsigned int bytesTransferred = 0;
++	unsigned long long bytesTransferred = 0;
+ 	unsigned int currentPercent;
+ 	unsigned int previousPercent = 0;
+ 	Interface::Print("0%%");
+ 
+@@ -1100,9 +1133,9 @@ bool BridgeManager::SendFile(FILE *file, unsigned int destination, unsigned int
+ 			int sendEmptyTransferFlags = (filePartIndex == 0) ? kEmptyTransferNone : kEmptyTransferBefore;
+ 
+ 			// Send
+ 			SendFilePartPacket *sendFilePartPacket = new SendFilePartPacket(file, fileTransferPacketSize);
+-			success = SendPacket(sendFilePartPacket, kDefaultTimeoutSend, sendEmptyTransferFlags);
++			success = sendFilePartPacket->Valid() && SendPacket(sendFilePartPacket, kDefaultTimeoutSend, sendEmptyTransferFlags);
+ 			delete sendFilePartPacket;
+ 
+ 			if (!success)
+ 			{
+@@ -1113,17 +1146,19 @@ bool BridgeManager::SendFile(FILE *file, unsigned int destination, unsigned int
+ 
+ 			// Response
+ 			SendFilePartResponse *sendFilePartResponse = new SendFilePartResponse();
+ 			success = ReceivePacket(sendFilePartResponse);
+-			int receivedPartIndex = sendFilePartResponse->GetPartIndex();
++			int receivedPartIndex = success ? (int)sendFilePartResponse->GetPartIndex() : -1;
+ 
+ 			delete sendFilePartResponse;
+ 
+ 			if (!success)
+ 			{
+ 				Interface::PrintErrorSameLine("\n");
+ 				Interface::PrintError("Failed to receive file part response!\n");
+ 
++				// Never replay or advance the file after an ambiguous CDC ACK.
++				if (cdc) return false;
+ 				for (int retry = 0; retry < 4; retry++)
+ 				{
+ 					Interface::PrintErrorSameLine("\n");
+ 					Interface::PrintError("Retrying...");
+diff --git a/heimdall/source/BridgeManager.h b/heimdall/source/BridgeManager.h
+index c1d293d..6622189 100644
+--- a/heimdall/source/BridgeManager.h
++++ b/heimdall/source/BridgeManager.h
+@@ -32,8 +32,9 @@ struct libusb_device;
+ struct libusb_device_handle;
+ 
+ namespace Heimdall
+ {
++	class CDCTransport;
+ 	class InboundPacket;
+ 	class OutboundPacket;
+ 
+ 	class DeviceIdentifier
+@@ -108,8 +109,10 @@ namespace Heimdall
+ 
+ 			static const DeviceIdentifier supportedDevices[kSupportedDeviceCount];
+ 
+ 			bool verbose;
++			CDCTransport *cdc = nullptr;
++			unsigned int sessionInfo = 0;
+ 
+ 			libusb_context *libusbContext;
+ 			libusb_device_handle *deviceHandle;
+ 			libusb_device *heimdallDevice;
+@@ -144,9 +147,10 @@ namespace Heimdall
+ 			int ReceiveBulkTransfer(unsigned char *data, int length, int timeout, bool retry = true) const;
+ 
+ 		public:
+ 
+-			BridgeManager(bool verbose);
++			BridgeManager(bool verbose, CDCTransport *transport = nullptr);
++			unsigned int SessionInfo() const { return sessionInfo; }
+ 			~BridgeManager();
+ 
+ 			bool DetectDevice(void);
+ 			int Initialise(bool resume);
+diff --git a/heimdall/source/FlashAction.cpp b/heimdall/source/FlashAction.cpp
+index cabaea9..78b0d9a 100644
+--- a/heimdall/source/FlashAction.cpp
++++ b/heimdall/source/FlashAction.cpp
+@@ -146,14 +146,16 @@ static void closeFiles(vector<PartitionFile>& partitionFiles, FILE *& pitFile)
+ }
+ 
+ static bool sendTotalTransferSize(BridgeManager *bridgeManager, const vector<PartitionFile>& partitionFiles, FILE *pitFile, bool repartition)
+ {
+-	unsigned int totalBytes = 0;
++	unsigned long long totalBytes = 0;
+ 
+ 	for (vector<PartitionFile>::const_iterator it = partitionFiles.begin(); it != partitionFiles.end(); it++)
+ 	{
+ 		FileSeek(it->file, 0, SEEK_END);
+-		totalBytes += (unsigned int)FileTell(it->file);
++		const auto size = FileTell(it->file);
++		if (size <= 0 || size > (1LL << 36)) return false;
++		totalBytes += size;
+ 		FileRewind(it->file);
+ 	}
+ 
+ 	if (repartition)
+@@ -164,8 +166,13 @@ static bool sendTotalTransferSize(BridgeManager *bridgeManager, const vector<Par
+ 	}
+ 
+ 	bool success;
+ 	
++	if (totalBytes > 0xffffffffULL && (bridgeManager->SessionInfo() >> 16) < 2)
++	{
++		Interface::PrintError("64-bit transfer size not negotiated.\n");
++		return false;
++	}
+ 	TotalBytesPacket *totalBytesPacket = new TotalBytesPacket(totalBytes);
+ 	success = bridgeManager->SendPacket(totalBytesPacket);
+ 	delete totalBytesPacket;
+ 
+diff --git a/heimdall/source/ReceiveFilePartPacket.h b/heimdall/source/ReceiveFilePartPacket.h
+index cc047f1..bae2348 100644
+--- a/heimdall/source/ReceiveFilePartPacket.h
++++ b/heimdall/source/ReceiveFilePartPacket.h
+@@ -34,9 +34,9 @@ namespace Heimdall
+ 			{
+ 				kDataSize = 500
+ 			};
+ 
+-			ReceiveFilePartPacket() : InboundPacket(kDataSize, true)
++			ReceiveFilePartPacket(unsigned int size = kDataSize) : InboundPacket(size, true)
+ 			{
+ 			}
+ 
+ 			bool Unpack(void)
+diff --git a/heimdall/source/SendFilePartPacket.h b/heimdall/source/SendFilePartPacket.h
+index 9fe51b8..c107f47 100644
+--- a/heimdall/source/SendFilePartPacket.h
++++ b/heimdall/source/SendFilePartPacket.h
+@@ -31,23 +31,22 @@
+ namespace Heimdall
+ {
+ 	class SendFilePartPacket : public OutboundPacket
+ 	{
++		bool valid = true;
+ 		public:
++			bool Valid() const { return valid; }
+ 
+ 			SendFilePartPacket(FILE *file, unsigned int size) : OutboundPacket(size)
+ 			{
+ 				memset(data, 0, size);
+ 
+-				unsigned int position = (unsigned int)FileTell(file);
+-
+-				FileSeek(file, 0, SEEK_END);
+-				unsigned int fileSize = (unsigned int)FileTell(file);
+-				FileSeek(file, position, SEEK_SET);
+-
+-				// min(fileSize, size)
+-				unsigned int bytesToRead = (fileSize < size) ? fileSize - position : size;
+-				(void)fread(data, 1, bytesToRead, file);
++				const auto position = FileTell(file);
++				if (position < 0 || FileSeek(file, 0, SEEK_END)) { valid = false; return; }
++				const auto end = FileTell(file);
++				if (end <= position || FileSeek(file, position, SEEK_SET)) { valid = false; return; }
++				size_t count = (end - position < size) ? size_t(end - position) : size;
++				valid = fread(data, 1, count, file) == count;
+ 			}
+ 
+ 			SendFilePartPacket(unsigned char *buffer, unsigned int size) : OutboundPacket(size)
+ 			{
+diff --git a/heimdall/source/TotalBytesPacket.h b/heimdall/source/TotalBytesPacket.h
+index ccd21e2..29568c9 100644
+--- a/heimdall/source/TotalBytesPacket.h
++++ b/heimdall/source/TotalBytesPacket.h
+@@ -29,27 +29,28 @@ namespace Heimdall
+ 	class TotalBytesPacket : public SessionSetupPacket
+ 	{
+ 		private:
+ 
+-			unsigned int totalBytes;
++			unsigned long long totalBytes;
+ 
+ 		public:
+ 
+-			TotalBytesPacket(unsigned int totalBytes) : SessionSetupPacket(SessionSetupPacket::kTotalBytes)
++			TotalBytesPacket(unsigned long long totalBytes) : SessionSetupPacket(SessionSetupPacket::kTotalBytes)
+ 			{
+ 				this->totalBytes = totalBytes;
+ 			}
+ 
+-			unsigned int GetTotalBytes(void) const
++			unsigned long long GetTotalBytes(void) const
+ 			{
+ 				return (totalBytes);
+ 			}
+ 
+ 			void Pack(void)
+ 			{
+ 				SessionSetupPacket::Pack();
+ 
+-				PackInteger(SessionSetupPacket::kDataSize, totalBytes);
++				PackInteger(SessionSetupPacket::kDataSize, (unsigned int)totalBytes);
++				PackInteger(SessionSetupPacket::kDataSize + 4, (unsigned int)(totalBytes >> 32));
+ 			}
+ 	};
+ }
+ 
+diff --git a/heimdall/source/main.cpp b/heimdall/source/main.cpp
+index 03dd39c..ab9822e 100644
+--- a/heimdall/source/main.cpp
++++ b/heimdall/source/main.cpp
+@@ -27,8 +27,9 @@
+ // libpit
+ #include "libpit.h"
+ 
+ // Heimdall
++#include "CDCTransport.h"
+ #include "Heimdall.h"
+ #include "HelpAction.h"
+ #include "Interface.h"
+ 
+@@ -42,8 +43,10 @@ int main(int argc, char **argv)
+ 		Interface::PrintUsage();
+ 		return (0);
+ 	}
+ 
++	if (string(argv[1]) == "cdc") return RunCDC(argc, argv);
++
+ 	int result = 0;
+ 	map<string, Interface::ActionInfo>::const_iterator actionIt = Interface::GetActionMap().find(argv[1]);
+ 
+ 	if (actionIt != Interface::GetActionMap().end())

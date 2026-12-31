@@ -14,7 +14,12 @@ TARGET="arm64-apple-macosx13.0"
 BUILD_DIR=".build/odinmac"
 APP_BUNDLE="OdinMac.app"
 CONTENTS="$APP_BUNDLE/Contents"
-HEIMDALL_BIN="vendor/heimdall/heimdall"
+HEIMDALL_BIN=".build/cdc-engine/heimdall"
+# The upstream vendored executable predates CDC. Never silently bundle it.
+if [ ! -x "$HEIMDALL_BIN" ] || [ "$(find native patches scripts/build-heimdall.sh -newer "$HEIMDALL_BIN" -print | head -n 1)" ]; then
+  bash scripts/build-heimdall.sh
+fi
+test "$("$HEIMDALL_BIN" cdc version)" = "odinmac-cdc/1"
 FW_FLAGS="-framework AppKit -framework SwiftUI -framework Foundation -framework UniformTypeIdentifiers -framework Combine -framework IOKit"
 
 echo "==> Cleaning previous build..."

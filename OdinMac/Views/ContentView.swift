@@ -202,6 +202,13 @@ struct ContentView: View {
                 tabButton("About", icon: "info.circle.fill", index: 3)
             }
             Spacer()
+            Picker("Transport", selection: $vm.transport) {
+                ForEach(OdinTransport.allCases, id: \.self) { mode in Text(mode.rawValue).tag(mode) }
+            }
+            .pickerStyle(.segmented)
+            .frame(width: 330)
+            .disabled(vm.isFlashing || vm.probing)
+            .help("Auto prefers a single Samsung CDC port. No fallback after connection.")
             Button {
                 showSetup = true
             } label: {
@@ -250,9 +257,14 @@ struct ContentView: View {
         case 0:
             HStack(spacing: 0) {
                 VStack(spacing: 0) {
-                    PartitionPanelView(config: vm.config)
+                    PartitionPanelView(config: vm.config).disabled(vm.isFlashing || vm.probing)
                     Divider().background(Color.white.opacity(0.06))
-                    FlashOptionsView(config: vm.config)
+                    if vm.transport == .legacy {
+                        FlashOptionsView(config: vm.config).disabled(vm.isFlashing)
+                    } else {
+                        Text("CDC is experimental • Strict PIT match • No reboot or readback. Choose Legacy USB for USB options.")
+                            .font(.caption).foregroundColor(.orange).padding(10)
+                    }
                     Divider().background(Color.white.opacity(0.06))
                     LogView(entries: vm.logs)
                         .frame(minHeight: 135, idealHeight: 135, maxHeight: 135)
@@ -278,14 +290,29 @@ struct ContentView: View {
     // MARK: - PIT panel
 
     private var pitPanel: some View {
-        Group {
-            if let pit = vm.flasher.pitTable {
+        VStack(spacing: 8) {
+            HStack {
+                Button("Test CDC handshake") { vm.probe(read: false) }
+                    .disabled(vm.transport == .legacy)
+                Button("Read PIT") { vm.probe(read: true) }.buttonStyle(.borderedProminent)
+                Button("Export PIT…") { vm.savePIT() }.disabled(vm.pitBytes == nil)
+                if vm.probing { ProgressView().controlSize(.small) }
+                Spacer()
+                Text(vm.devicePIT == nil ? "No device PIT" : "Device PIT")
+                    .font(.caption).foregroundColor(.secondary)
+            }
+            .disabled(vm.isFlashing || vm.probing || !vm.heimdallAvailable)
+            .padding(.horizontal, 14).padding(.top, 10)
+            Text(vm.probeStatus).font(.caption).textSelection(.enabled)
+            if let pit = vm.devicePIT { pitTableView(pit) }
+            else if let pit = vm.flasher.pitTable {
+                Text("Firmware PIT • local mapping only").foregroundColor(.orange)
                 pitTableView(pit)
             } else {
                 VStack(spacing: 8) {
                     Image(systemName: "tablecells").font(.system(size: 32)).foregroundColor(.gray.opacity(0.3))
                     Text("PIT table not yet loaded").font(.system(size: 12)).foregroundColor(.gray.opacity(0.5))
-                    Text("Downloaded automatically at flash start.")
+                    Text("Read PIT includes its own handshake. Start from a fresh Download Mode session.")
                         .font(.system(size: 10)).foregroundColor(.gray.opacity(0.3))
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -306,7 +333,7 @@ struct ContentView: View {
     private var pitHeaderRow: some View {
         HStack(spacing: 0) {
             pitCell("ID",    40, header: true);  pitCell("Name",       130, header: true)
-            pitCell("Flash", 130, header: true); pitCell("Size",       80, header: true)
+            pitCell("Flash", 130, header: true); pitCell("Blocks",     80, header: true)
             pitCell("Type",  80, header: true);  Spacer()
         }
         .background(Color(red: 0.12, green: 0.12, blue: 0.16))
@@ -315,7 +342,7 @@ struct ContentView: View {
     private func pitEntryRow(_ e: PITEntry) -> some View {
         HStack(spacing: 0) {
             pitCell("\(e.identifier)", 40); pitCell(e.partitionName, 130)
-            pitCell(e.flashFileName, 130); pitCell(String(format: "%.1f MB", e.sizeMB), 80)
+            pitCell(e.flashFileName, 130); pitCell(String(e.blockCount), 80)
             pitCell(deviceTypeLabel(e.deviceType), 80); Spacer()
         }
         .background(Color(red: 0.09, green: 0.09, blue: 0.12))
@@ -389,13 +416,17 @@ struct ContentView: View {
     private var actionButtons: some View {
         HStack(spacing: 8) {
             Spacer()
+            if selectedTab == 0 {
+                actionBtn("CDC Dry Run", icon: "checklist", color: .accentColor,
+                          enabled: vm.config.hasAnyFile && !vm.probing && !vm.isFlashing) { vm.preview() }
+            }
             actionBtn("Clear Log",  icon: "trash",                   color: .gray.opacity(0.7)) { vm.clearLogs() }
-            actionBtn("Reset",      icon: "arrow.counterclockwise",  color: .gray)              { vm.reset() }
+            actionBtn("Reset",      icon: "arrow.counterclockwise",  color: .gray, enabled: !vm.isFlashing && !vm.probing) { vm.reset() }
             actionBtn(
                 vm.isFlashing ? "Stop Flash" : "Start Flash",
                 icon:  vm.isFlashing ? "stop.fill" : "bolt.fill",
                 color: vm.isFlashing ? .red : (vm.canFlash ? Color(red: 0.2, green: 0.6, blue: 1.0) : .gray),
-                enabled: vm.isFlashing || vm.canFlash,
+                enabled: vm.isFlashing || (selectedTab == 0 && vm.canFlash),
                 primary: !vm.isFlashing && vm.canFlash
             ) {
                 vm.isFlashing ? vm.stopFlash() : vm.startFlash()

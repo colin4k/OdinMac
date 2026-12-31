@@ -67,7 +67,7 @@ final class USBDeviceManager: ObservableObject {
 
             let bus = Self.samsungBusState()
             // OR the two signals — either one alone is enough to count as connected.
-            let inDownloadMode = self.heimdall.detectOnQueue() || bus.downloadMode
+            let inDownloadMode = bus.downloadMode || self.heimdall.detectOnQueue()
 
             DispatchQueue.main.async {
                 self.inFlight = false

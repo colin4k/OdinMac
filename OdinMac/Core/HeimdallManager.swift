@@ -1,6 +1,12 @@
 import Foundation
 
-/// Drives the bundled Heimdall CLI (the proven, libusb-based Samsung flashing
+enum OdinTransport: String, CaseIterable {
+    case auto = "Auto"
+    case native = "Native CDC"
+    case legacy = "Legacy USB"
+}
+
+/// Drives the bundled Heimdall CLI (Samsung flashing
 /// engine) as a subprocess. All device I/O goes through Heimdall, so OdinMac
 /// never speaks the raw Odin protocol itself. That is what keeps flashing safe.
 ///
@@ -40,7 +46,12 @@ final class HeimdallManager: @unchecked Sendable {
     let queue = DispatchQueue(label: "com.odinmac.heimdall")
 
     private var current: Process?
-    private(set) var isBusy = false
+    private let processLock = NSLock()
+    private var busy = false
+    private(set) var isBusy: Bool {
+        get { processLock.lock(); defer { processLock.unlock() }; return busy }
+        set { processLock.lock(); busy = newValue; processLock.unlock() }
+    }
 
     // MARK: - Locating the engine
 
@@ -54,6 +65,7 @@ final class HeimdallManager: @unchecked Sendable {
         }
         // 2) Common locations / repo checkout (useful when run from build dir)
         let candidates = [
+            FileManager.default.currentDirectoryPath + "/.build/cdc-engine/heimdall",
             "/opt/homebrew/bin/heimdall",
             "/usr/local/bin/heimdall",
             FileManager.default.currentDirectoryPath + "/vendor/heimdall/heimdall",
@@ -79,6 +91,35 @@ final class HeimdallManager: @unchecked Sendable {
         runSync(["detect"]).exitCode == 0
     }
 
+    // Select before starting a transaction. Ambiguity, timeouts and protocol
+    // errors never trigger a second backend or an implicit session resume.
+    func resolve(_ preference: OdinTransport) async throws -> OdinTransport {
+        if preference == .legacy { return .legacy }
+        return try await withBusyQueue {
+            let result = self.runSync(["cdc", "detect"])
+            if result.exitCode == 0 && result.output.contains("CDC OK detect") { return .native }
+            if preference == .auto && result.output.contains("No Samsung 04e8:685d") { return .legacy }
+            throw HeimdallError.commandFailed("cdc detect", result.output)
+        }
+    }
+
+    func cdc(_ operation: String, arguments: [String] = [],
+             onLine: @escaping (String) -> Void) async throws {
+        try await withBusyQueue {
+            let result = self.runSync(["cdc", operation] + arguments, onLine: onLine)
+            guard result.exitCode == 0, result.output.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("CDC OK \(operation)") else {
+                throw HeimdallError.commandFailed("cdc \(operation)", result.output)
+            }
+        }
+    }
+
+    func nativePIT(onLine: @escaping (String) -> Void) async throws -> Data {
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).pit")
+        defer { try? FileManager.default.removeItem(at: temp) }
+        try await cdc("download-pit", arguments: [temp.path], onLine: onLine)
+        return try Data(contentsOf: temp)
+    }
+
     // MARK: - PIT
 
     /// Downloads and returns the device's PIT (partition table) without rebooting.
@@ -88,12 +129,7 @@ final class HeimdallManager: @unchecked Sendable {
                 .appendingPathComponent("odinmac-\(UUID().uuidString).pit")
             defer { try? FileManager.default.removeItem(at: tmp) }
 
-            var result = self.runSync(Self.downloadPITArguments(output: tmp), onLine: onLine)
-            if result.exitCode != 0, Self.needsResumeRetry(result.output) {
-                onLine("Existing Download Mode session detected. Retrying PIT download with --resume.")
-                Thread.sleep(forTimeInterval: 0.5)
-                result = self.runSync(Self.downloadPITArguments(output: tmp, resume: true), onLine: onLine)
-            }
+            let result = self.runSync(Self.downloadPITArguments(output: tmp), onLine: onLine)
 
             guard result.exitCode == 0 else {
                 if Self.needsReconnect(result.output) { throw HeimdallError.reconnectRequired }
@@ -184,10 +220,6 @@ final class HeimdallManager: @unchecked Sendable {
         return !(text.contains("action: flash") && text.contains("arguments:"))
     }
 
-    static func needsResumeRetry(_ output: String) -> Bool {
-        output.localizedCaseInsensitiveContains("protocol initialisation failed")
-    }
-
     static func needsReconnect(_ output: String) -> Bool {
         let text = output.lowercased()
         return text.contains("setting up interface failed") ||
@@ -204,7 +236,9 @@ final class HeimdallManager: @unchecked Sendable {
 
     /// Terminates an in-progress Heimdall process (used by the Stop button).
     func cancel() {
-        queue.async { self.current?.terminate() }
+        processLock.lock()
+        defer { processLock.unlock() }
+        if current?.isRunning == true { current?.terminate() }
     }
 
     // MARK: - Process plumbing
@@ -238,7 +272,7 @@ final class HeimdallManager: @unchecked Sendable {
         do { try proc.run() }
         catch { return RunResult(exitCode: -1, output: "Failed to launch heimdall: \(error.localizedDescription)") }
 
-        current = proc
+        processLock.lock(); current = proc; processLock.unlock()
         let handle = pipe.fileHandleForReading
         var pending = Data()
         var full = Data()
@@ -263,7 +297,7 @@ final class HeimdallManager: @unchecked Sendable {
         }
 
         proc.waitUntilExit()
-        current = nil
+        processLock.lock(); current = nil; processLock.unlock()
         let output = String(data: full, encoding: .utf8) ?? ""
         return RunResult(exitCode: proc.terminationStatus, output: output)
     }

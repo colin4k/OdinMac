@@ -54,6 +54,7 @@ final class PITParser {
         guard magic == PITTable.kMagicNumber else { throw PITParseError.invalidMagic }
 
         let entryCount = data.uint32(at: 4)
+        guard entryCount > 0, data.count <= 1_048_576 else { throw PITParseError.invalidEntry }
         guard data.count >= 28 + Int(entryCount) * PITTable.kEntrySize else {
             throw PITParseError.truncatedData
         }
@@ -109,7 +110,6 @@ final class PITParser {
 private extension Data {
     func uint32(at offset: Int) -> UInt32 {
         guard count >= offset + 4 else { return 0 }
-        return subdata(in: offset..<(offset + 4))
-            .withUnsafeBytes { $0.load(as: UInt32.self).littleEndian }
+        return withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self).littleEndian }
     }
 }
