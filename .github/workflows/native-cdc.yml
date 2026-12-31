@@ -36,6 +36,7 @@ jobs:
       - name: Exercise Python and C++ independently over pseudo terminals
         run: |
           .build/venv/bin/python -B tools/probe/test_probe.py
+          .build/venv/bin/python -B tools/probe/test_stock.py
           bash scripts/build-heimdall.sh --pty-test
       - name: Build Apple Silicon app and installer
         run: |

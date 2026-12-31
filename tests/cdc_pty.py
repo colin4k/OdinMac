@@ -8,12 +8,12 @@ def frame(*args):
     return struct.pack("<"+"I"*len(args), *args).ljust(1024, b"\0")
 def ack(code, val=0):
     return struct.pack("<II",code,val)
-def table():
+def table(count=7, size=4096):
     entries = b""
-    for i in range(7):
+    for i in range(count):
         entries += struct.pack("<9I32s32s32s",0,2,10+i,1,0,2048,8192,0,0,
                                ("TEST%d"%i).encode(), ("test%d.img"%i).encode(),b"")
-    return (ack(0x12349876,7)+bytes(20)+entries).ljust(4096,b"\0")
+    return (ack(0x12349876,count)+bytes(20)+entries).ljust(size,b"\0")
 
 class Native(unittest.TestCase):
     def setUp(self):
@@ -62,9 +62,9 @@ class Native(unittest.TestCase):
         time.sleep(.002)
         os.write(self.master,response[2:])
 
-    def begin(self):
+    def begin(self, response=0x20000):
         self.step(b"ODIN",b"LOKE")
-        self.step(frame(100,0),ack(100,0x20000))
+        self.step(frame(100,0),ack(100,response))
         self.step(frame(100,5,K),ack(100))
 
     def dump(self,raw=None):
@@ -120,6 +120,18 @@ class Native(unittest.TestCase):
         self.step(frame(103,0),ack(103))
         self.finish()
         self.assertEqual(self.out.read_bytes(),table())
+
+    def test_t970_read_profile(self):
+        # Match observed session and PIT dimensions. Entries are synthetic.
+        raw = table(87, 16384)
+        self.start("download-pit", self.out)
+        self.begin(0x00028000)
+        self.dump(raw)
+        self.step(frame(103,0),ack(103))
+        out = self.finish()
+        self.assertIn("CDC session response 0x00028000", out)
+        self.assertIn("CDC PIT validated: 87 entries, 16384 bytes", out)
+        self.assertEqual(self.out.read_bytes(), raw)
 
     def test_failed_end(self):
         self.start("download-pit",self.out)
