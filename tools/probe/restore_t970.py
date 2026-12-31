@@ -69,11 +69,61 @@ def preflight(pit, files):
     return before
 
 
+def require_disconnect():
+    # A successful dump-pit --no-reboot may still show "Downloading".
+    # Observe removal without opening the port or consuming a handshake.
+    devices = mac.usb_devices()
+    if mac.download_products(devices):
+        mac.check_devices(devices)
+        answer = input("仍检测到下载模式设备。若有写入任务或状态不明，请勿断线，输入 q 取消。"
+                       "仅在确认上次进程已结束且没有写入任务时，拔下平板线后按回车 > ")
+        require(not answer.strip(), "已取消，未打开串口。")
+        require(not mac.download_products(mac.usb_devices()),
+                "仍有下载模式设备连接，未启动 samloader。")
+    print("已确认当前没有下载模式设备。请先确认平板已真正退出上一次 Download Mode。")
+    print("从关机状态按住两个音量键并接线，警告页短按音量上。不要只拔插线。")
+
+
+def run_engine(cmd):
+    # Only observe stdout. stdin stays on the user's terminal for the original
+    # confirmation, stderr stays on the terminal for errors and progress bars.
+    # Do not wait for a newline: the y/n prompt is flushed without one.
+    tail = b""
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE) as proc:
+        while True:
+            chunk = proc.stdout.read1(8192)
+            if not chunk:
+                break
+            tail = (tail + chunk)[-8192:]
+            try:
+                sys.stdout.buffer.write(chunk)
+                sys.stdout.buffer.flush()
+            except OSError:
+                # Keep draining the child even if the local display fails.
+                pass
+        status = proc.wait()
+    if status == 0:
+        return
+    # Only diagnose the exact pinned CLI's initial handshake. An incomplete
+    # or unknown transcript must never authorize a retry or a disconnect.
+    lines = tail.replace(b"\r", b"").strip().split(b"\n")
+    if (status == 1 and len(lines) == 1
+            and lines[0].endswith(b"Continue? [y/n] Initializing protocol...")):
+        raise ProbeError("初始 ODIN/LOKE 握手失败。未进入刷写会话，未下发 PIT 或镜像。"
+                         "不要在本次下载模式重复握手。")
+    if b"Flashing PIT" in tail or b"PIT flash successful" in tail:
+        raise ProbeError(f"samloader 退出码 {status}。已进入 PIT 写入阶段，可能已部分写入。"
+                         "保留首个错误，请勿自行断线、重启或重刷。")
+    raise ProbeError(f"samloader 退出码 {status}。无法确认最终写入状态。"
+                     "保留首个错误，请勿自行断线、重启或重刷。")
+
+
 def launch(binary, files, before):
     require(sys.stdin.isatty() and sys.stdout.isatty(), "请使用交互终端，不要管道输入或重定向。")
     print("请确认平板确为 SM-T970 国行 CHN、下载模式 B:2，固件来源可信，允许清空数据。")
-    print("关闭其他串口程序。此前会话已结束，请重新进入 Download Mode，直连 Mac。")
-    print("只连接目标平板。确认屏幕显示 Downloading，等待 3 秒，不要提前握手。")
+    print("关闭其他串口程序，只连接目标平板。")
+    require_disconnect()
+    print("确认屏幕显示 Downloading，等待 3 秒，不要提前握手或读取 PIT。")
     print("会下发 CSC 内的 PIT。引擎先写 PIT 再读回，无法在同一会话写前核对真机。")
     print("本工具无法自动确认当前机型、防回滚、签名或引导副本。失败可能无法开机。")
     if input(f"确认上述条件并开始刷写请输入 {CONFIRM}，其他输入取消 > ").strip() != CONFIRM:
@@ -86,8 +136,7 @@ def launch(binary, files, before):
     print("即将交给 samloader 复核 MD5。最终清空数据提示输入 y 继续，n 取消。")
     print("开始传输后不要拔线、合盖、重启或中断。", flush=True)
     # No shell, fallback engine, force, erase, explicit PIT, skip, or AVB overrides.
-    status = subprocess.run(cmd).returncode
-    require(status == 0, f"samloader 退出码 {status}。可能已部分写入。保留首个错误，勿自动重试。")
+    run_engine(cmd)
     print("引擎报告会话完成。请检查平板启动及激活结果，保持引导加载程序解锁。")
 
 

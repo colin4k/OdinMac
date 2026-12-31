@@ -1,5 +1,6 @@
 """Synthetic stock TARs and mocked launch only. Never run a real flash."""
 import hashlib
+from io import BytesIO
 import shutil
 import struct
 import subprocess
@@ -60,7 +61,7 @@ class Restore(unittest.TestCase):
         launch.assert_not_called()
         engine.assert_not_called()
 
-    @patch("restore_t970.subprocess.run")
+    @patch("restore_t970.run_engine")
     def test_non_tty(self, run):
         with patch.object(sys.stdin, "isatty", return_value=False):
             with self.assertRaises(r.ProbeError):
@@ -71,30 +72,83 @@ class Restore(unittest.TestCase):
     @patch("sys.stdin.isatty", return_value=True)
     @patch("builtins.input")
     @patch("restore_t970.mac.usb_devices")
-    @patch("restore_t970.subprocess.run")
+    @patch("restore_t970.run_engine")
     def test_guards_and_launch(self, run, devices, answer, *_):
         before = r.preview.fingerprint(self.files)
         good = (0x04e8,0x685d)
         for value, ports in [("yes",[good]), ("",[good]), (r.CONFIRM,[]),
                              (r.CONFIRM,[good,good]),(r.CONFIRM,[(0x04e8,0x6601)])]:
             answer.return_value = value
-            devices.return_value = ports
+            devices.side_effect = [[], ports]
             with self.assertRaises(r.ProbeError):
                 r.launch("samloader", self.files, before)
             run.assert_not_called()
-        devices.return_value = [good]
-        answer.return_value = r.CONFIRM
-        run.return_value.returncode = 1
+        devices.side_effect = [[good], [], [good]]
+        answer.side_effect = ["", r.CONFIRM]
+        run.side_effect = r.ProbeError("failed")
         with self.assertRaises(r.ProbeError):
             r.launch("samloader", self.files, before)
         run.assert_called_once_with(["samloader","--usb-backend","vcom","flash",
                                      "--BL",self.files["BL"],"--AP",self.files["AP"],
                                      "--CSC",self.files["CSC"]])
         run.reset_mock()
+        devices.side_effect = [[], [good]]
+        answer.side_effect = [r.CONFIRM]
         self.files["AP"].write_bytes(b"changed")
         with self.assertRaises(r.ProbeError):
             r.launch("samloader",self.files,before)
         run.assert_not_called()
+
+
+    @patch("restore_t970.mac.usb_devices")
+    @patch("builtins.input")
+    def test_stale_connection(self, answer, devices):
+        connected = [(0x04e8,0x685d)]
+        devices.return_value = connected
+        answer.return_value = ""
+        with self.assertRaisesRegex(r.ProbeError, "仍有下载模式"):
+            r.require_disconnect()
+        answer.return_value = "q"
+        with self.assertRaisesRegex(r.ProbeError, "已取消"):
+            r.require_disconnect()
+        devices.return_value = connected * 2
+        with self.assertRaises(r.ProbeError):
+            r.require_disconnect()
+
+    @patch("restore_t970.subprocess.Popen")
+    @patch("restore_t970.sys.stdout")
+    def test_stage_messages(self, out, popen):
+        prompt = (b"\n\n\nFlash list contains userdata. This will wipe the device's data. "
+                  b"Continue? [y/n] ")
+        hello = prompt + b"Initializing protocol...\n"
+        session = hello + b"Protocol initialization successful.\n\nBeginning session...\n"
+        for log, code, message in [
+                (hello, 1, "握手失败"),
+                (session, 1, "无法确认"),
+                (session + b"Session begun.\nFlashing PIT\n", 1, "已进入 PIT"),
+                (b"Flashing PIT\n" + hello, 1, "已进入 PIT"),
+                (b"", 1, "无法确认"),
+                (hello, -9, "无法确认")]:
+            with self.subTest(log=log, code=code):
+                popen.reset_mock()
+                proc = popen.return_value.__enter__.return_value
+                proc.stdout.read1.side_effect = [log[:10], log[10:], b""]
+                proc.wait.return_value = code
+                with self.assertRaisesRegex(r.ProbeError, message):
+                    r.run_engine(["mock"])
+                popen.assert_called_once_with(["mock"], stdout=subprocess.PIPE)
+        proc.stdout.read1.side_effect = [prompt, b"done", b""]
+        proc.wait.return_value = 0
+        r.run_engine(["mock"])
+        out.buffer.write.assert_any_call(prompt)
+
+    @patch("restore_t970.sys.stdout")
+    def test_real_subprocess_stdout(self, out):
+        # No firmware, serial port, or actual CLI is invoked here.
+        buf = BytesIO()
+        out.buffer = buf
+        r.run_engine([sys.executable, "-c", "print('Continue? [y/n] ', end='', flush=True)"])
+        self.assertEqual(buf.getvalue(), b"Continue? [y/n] ")
 
 
 if __name__ == "__main__":

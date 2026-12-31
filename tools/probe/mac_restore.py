@@ -163,8 +163,12 @@ def usb_devices():
     return result
 
 
+def download_products(devices):
+    return [pid for vid, pid in devices if vid == 0x04e8 and pid in (0x6601, 0x685d, 0x68c3)]
+
+
 def check_devices(devices):
-    matches = [pid for vid, pid in devices if vid == 0x04e8 and pid in (0x6601, 0x685d, 0x68c3)]
+    matches = download_products(devices)
     if matches != [0x685d]:
         raise ProbeError(f"发现 {len(matches)} 台兼容下载设备。请仅连接一台处于 Download Mode 的 04E8:685D 平板。")
 
