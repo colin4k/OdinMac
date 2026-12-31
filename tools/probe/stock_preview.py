@@ -56,9 +56,9 @@ def measure(src):
                 android_sparse=first == b"\x3a\xff\x26\xed")
 
 
-def measure_member(src, compressed):
+def measure_member(src, compressed, consume=measure):
     if not compressed:
-        return measure(src)
+        return consume(src)
     tool = shutil.which("lz4")
     if not tool:
         raise ProbeError("未找到 lz4")
@@ -76,7 +76,7 @@ def measure_member(src, compressed):
         writer = Thread(target=supply)
         writer.start()
         try:
-            info = measure(proc.stdout)
+            info = consume(proc.stdout)
             if proc.wait(timeout=10):
                 raise ProbeError("LZ4 解压失败")
         finally:

@@ -1,0 +1,38 @@
+name: T970 stock image measurement
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/native-cdc-transport]
+    paths: ['.github/workflows/t970-measure.yml', 'tests/t970_measure.py']
+permissions:
+  contents: read
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        tag: [DWB2, DVK5]
+        group: [ap, small]
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify pinned samloader and stream-check the stock package
+        run: |
+          set -euo pipefail
+          command -v lz4 || (sudo apt-get update -qq && sudo apt-get install -y lz4)
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          curl --proto '=https' -fsSL --retry 2 -o "$work/sam.zip" https://github.com/topjohnwu/samloader-rs/releases/download/3.0.0/samloader-v3.0.0-linux-x86_64.zip
+          echo "da8517eaef5934df3717c76c6b4e383b269b145e1adece43674eb93097ab769e  $work/sam.zip" | sha256sum -c -
+          unzip -p "$work/sam.zip" samloader > "$work/samloader"
+          chmod 700 "$work/samloader"
+          python3 -Bu tests/t970_measure.py "$work/samloader" "${{ matrix.tag }}" "${{ matrix.group }}" measurements
+      - uses: actions/upload-artifact@v4
+        with:
+          name: metadata-${{ matrix.tag }}-${{ matrix.group }}
+          path: measurements/*.json
+          if-no-files-found: error
+          retention-days: 7
