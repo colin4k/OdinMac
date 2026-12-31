@@ -157,3 +157,41 @@ python3 -B tools/probe/mac_restore.py --vcom-only /path/to/device.pit
 - 3.0.0 [索引 TAR 时](https://github.com/topjohnwu/samloader-rs/blob/f7cc0e4020e0f1cab00f89e5a4375eebf6c57ed2/odin/src/firmware/package.rs#L190-L240)收集首个 PIT。[准备阶段](https://github.com/topjohnwu/samloader-rs/blob/f7cc0e4020e0f1cab00f89e5a4375eebf6c57ed2/odin/src/flash.rs#L262-L266)会采用它，[执行阶段](https://github.com/topjohnwu/samloader-rs/blob/f7cc0e4020e0f1cab00f89e5a4375eebf6c57ed2/odin/src/flash.rs#L542-L567)先下发再读回。因此省略 `--pit` 仍可能写入 PIT。不能凭 HOME_CSC 的名称推断里面没有 PIT，也不能把它当作清除数据的 CSC。
 - 普通完整包按[文件名首项](https://github.com/topjohnwu/samloader-rs/blob/f7cc0e4020e0f1cab00f89e5a4375eebf6c57ed2/pit/src/lib.rs#L314-L318)匹配，再按[目标 ID 保留最后来源](https://github.com/topjohnwu/samloader-rs/blob/f7cc0e4020e0f1cab00f89e5a4375eebf6c57ed2/odin/src/flash.rs#L590-L627)。若清单允许这两个文件且设备 PIT 顺序不变，T970 样本的 XBL 和 XBL_CONFIG 预计会选择 38、39。条目调序后可能变成 40、41。[传输命令](https://github.com/topjohnwu/samloader-rs/blob/f7cc0e4020e0f1cab00f89e5a4375eebf6c57ed2/odin/src/protocol.rs#L196-L220)包含分区 ID，没有额外发送 file_offset。未知三星设备端是否同步另一副本。不要手选一组或强制双写。
 - 本地测试使用合成文件。运行 `python3 -B tools/probe/test_mac_restore.py`。macOS 下设置 `ODINMAC_ENGINE_SMOKE=1` 额外下载固定发行包并在合成数据上运行真实 CLI，测试不会连接平板。
+
+## 实验性 SM-T970 CHN DVK5 完整恢复
+
+**此操作会清空数据、写入分区表和引导镜像。失败可能导致设备无法开机或无法再进下载模式。** 仅适用于已在同一台设备上通过原生 CDC 和 VCOM 独立读回一致 PIT、已确认国行 SM-T970 和 B:2、持有可信原厂 T970ZCU2DVK5 完整包并接受风险的情况。需要保留数据或不能接受风险时，停止并联系三星授权服务。请先备份，准备好原账号。刷回原版不保证解决激活错误。
+
+独立命令 `restore_t970.py` 默认只离线核对。它不改变 GUI、Heimdall、原生 CDC、Python Probe 或 `mac_restore.py` 的限制。先设置本机实际路径。
+
+```bash
+PIT=/path/to/device.pit
+FW=/path/to/t970-firmware
+python3 -B tools/probe/restore_t970.py "$PIT" "$FW"
+```
+
+如已决定清空数据，下面的命令也会完整执行同一预检，无需先跑离线版。需要交互终端、Python 3、lz4 和 macOS。Mac 接电，平板电量充足，关闭其他串口或换机软件。使用可靠的数据线直连，断开其他三星设备。
+
+```bash
+caffeinate -i python3 -B tools/probe/restore_t970.py --write "$PIT" "$FW"
+```
+
+1. 脚本检查 AP、BL、普通 CSC 的包尾 MD5、41 个镜像、PIT 前缀和尾部补零、两份 VBMETA 摘要及预期映射。固件的 MD5 和文件名不能证明来源或替代签名校验。
+2. 仅在上一会话已结束且没有写入任务时，退出下载模式后重新进入。核对当前设备和 B:2。确认平板停留在 Downloading，等待 3 秒。不要再运行握手。机型、版本、来源或恢复条件有疑问，直接回车取消。
+3. 输入 `RESTORE SM-T970` 才会启动引擎。确认原版 BL、AP、CSC 路径。samloader 复核 MD5 后询问是否清空数据，输入 n 取消或 y 开始。不要在此期间更换设备、拔线、合盖或中断进程。
+4. 此路径沿用上游原包逻辑，包含 CSC 自动下发的 PIT。没有传入本地设备 PIT、强制双写、跳过文件、额外 NAND 擦除、关闭验证或自动重试。上游在发送包内 PIT 后才读取真机 PIT。脚本检查保存的布局和唯一匹配的 USB 下载设备，无法在同一会话内提前核实物理设备身份、各分区容量、防回滚状态或厂商签名。
+5. 引擎报告完成后等待设备启动。若明确提示恢复出厂设置，在确认无重要数据后按屏幕提示操作。不要重新锁定引导加载程序。若失败，保留首次错误和下载模式信息，勿盲目重试或覆盖单个引导分区。
+
+### XBL 协议回归
+
+`bash scripts/test-samloader-xbl.sh` 使用 Rust stable，在临时目录获取固定版本的上游代码，仅接入其单元测试用模拟设备。使用 87 行合成 PIT 和协议 v2，四个 XBL 候选按样本排列，其他镜像、标记和过滤清单为合成数据。检查模拟端收到的分区 ID、VBMETA 来源和 PIT 先后顺序。不会接入实机。对应 [GitHub Actions 测试](https://github.com/colin4k/OdinMac/actions/runs/52979076537/job/164033513746)。
+
+| 合成场景 | XBL 和 XBL_CONFIG 收到的目标 ID | PIT 操作 |
+|---|---|---|
+| 普通 CSC | 38、39 | 写后再读 |
+| 普通 CSC，调换两个候选组的顺序 | 40、41 | 写后再读 |
+| 不含 PIT 的 HOME_CSC 清单 | 38、39 | 仅读 |
+| 显式跳过两个名称，普通 CSC | 无 | 写后再读 |
+| 显式跳过两个名称，HOME_CSC | 无 | 仅读 |
+
+测试只证明主机端发送行为。无法推断设备端是否自动镜像引导副本。实际恢复使用未经修改的原版发行包，不使用显式跳过选项。Mac 实机已验证的范围为读取 PIT，尚未验证写入和开机。
