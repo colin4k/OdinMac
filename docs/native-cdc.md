@@ -46,12 +46,14 @@ H="./OdinMac.app/Contents/Resources/heimdall"
 - 固件检查需要一个本地 PIT，映射只接受唯一的分区名、ID 和精确的解压后文件名。当前原生路径仅处理 AP 类型的 PIT 条目。无法识别的文件或重复目标可能使原版固件的预检失败。请保留报错，切勿为通过检查而删减必需的镜像。不要使用来源不明的固件。
 - CDC 实验性写入会再次要求确认，重新从设备读取 PIT，要求与固件 PIT 的所有字节一致。仅在协议响应符合预期时继续，不允许 CDC 重分区、NAND 擦除、自动重启或恢复旧会话。更换固件或目标设备后不能沿用此前的测试结果。
 - 预检不验证厂商签名、防回滚版本、真实分区容量和固件完整性。不要把原始块数直接乘以固定的扇区长度判断容量。CDC 不提供写后回读，确认包只能证明协议响应。实际写入可能导致数据清除、系统无法启动，不能保证修复激活错误 -45。
-- 32 位文件位置和总长度已改为宽整数。测试验证了通过稀疏文件声明超过 4 GiB 的长度，未对物理设备完成该体积的写入。CDC 对单文件设置 64 GiB 边界。请在实机重复成功读 PIT、复核完整计划和具备独立恢复手段之前保持只读。
+- 32 位文件位置和总长度已改为宽整数。Linux 伪终端测试已完整传输 4 GiB 加 256 字节的合成镜像，验证分段、尾部内容和结束确认。物理设备尚未验证。CDC 对单文件设置 64 GiB 边界。请在实机重复成功读 PIT、复核完整计划和具备独立恢复手段之前保持只读。
 
 ## 复现测试
 
 ```bash
 bash scripts/build-heimdall.sh --pty-test
+# 可选的大文件测试。需要先完成上一步，使用同一测试版引擎。
+python3 -B tests/cdc_large_pty.py .build/Heimdall/heimdall_bin
 python3 -m venv .build/test-env
 .build/test-env/bin/python -m pip install --require-hashes -r tools/probe/requirements.txt
 .build/test-env/bin/python -B tools/probe/test_probe.py

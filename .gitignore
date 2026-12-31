@@ -32,3 +32,9 @@ DerivedData/
 .vscode/
 *.swp
 *.swo
+
+# Local diagnostic captures and test outputs
+/tools/probe/results/
+/results/
+__pycache__/
+*.pyc
