@@ -60,6 +60,45 @@ class Recovery(unittest.TestCase):
             with self.assertRaises(mac.ProbeError):
                 mac.usb_devices()
 
+    @patch("builtins.input", return_value="")
+    @patch("mac_restore.subprocess.check_output")
+    @patch("mac_restore.subprocess.run")
+    def test_ioreg_dictionary_root_to_pit(self, run, output, _):
+        tablet = {"idVendor": 1256, "idProduct": 26717}
+        monitor = {"idVendor": 1105, "idProduct": 39481}
+        root = {"IORegistryEntryName": "Root", "IORegistryEntryChildren": [
+            {"IORegistryEntryChildren": [monitor]},
+            {"IORegistryEntryChildren": [tablet]},
+        ]}
+        output.return_value = plistlib.dumps(root)
+        dest = self.folder / "vcom.pit"
+        def dump(args, check):
+            self.assertTrue(check)
+            self.assertEqual(args, ["samloader", "--usb-backend", "vcom", "dump-pit",
+                                    "--no-reboot", "--output", dest])
+            dest.write_bytes(self.raw)
+        run.side_effect = dump
+        mac.live("samloader", self.folder, self.raw)
+        run.assert_called_once()
+        root["IORegistryEntryChildren"].append(dict(tablet))
+        output.return_value = plistlib.dumps(root)
+        with self.assertRaises(mac.ProbeError):
+            mac.live("samloader", self.folder, self.raw)
+        run.assert_called_once()
+
+    @patch("mac_restore.subprocess.check_output")
+    def test_ioreg_bad_root_and_nested_nodes(self, output):
+        for bad in ("unexpected", 42, {"IORegistryEntryChildren": {}},
+                    {"IORegistryEntryChildren": [False]}):
+            with self.subTest(root=bad):
+                output.return_value = plistlib.dumps(bad)
+                with self.assertRaises(mac.ProbeError):
+                    mac.usb_devices()
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS ioreg only")
+    def test_real_ioreg_without_opening_ports(self):
+        self.assertIsInstance(mac.usb_devices(), list)
+
     def test_device_guard(self):
         good = (0x04e8, 0x685d)
         other = (0x04e8, 0x6601)

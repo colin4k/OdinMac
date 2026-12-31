@@ -146,8 +146,12 @@ def usb_devices():
         nodes = plistlib.loads(raw)
     except (plistlib.InvalidFileException, ValueError, ExpatError) as exc:
         raise ProbeError("无法读取 macOS USB 设备树，未连接串口。") from exc
-    if not isinstance(nodes, list):
-        raise ProbeError("无法识别 macOS USB 设备树。")
+    # ioreg can return one registry root dictionary or an array of roots.
+    # Keep the root itself so a device at the top level is counted too.
+    if isinstance(nodes, dict) and nodes:
+        nodes = [nodes]
+    elif not isinstance(nodes, list):
+        raise ProbeError(f"无法识别 macOS USB 设备树根节点 ({type(nodes).__name__})，未打开串口。")
     result = []
     while nodes:
         node = nodes.pop()
@@ -170,6 +174,7 @@ def live(binary, folder, expected):
           "看到 Downloading 等 3 秒再回车。不要预先握手。")
     check_devices(usb_devices())
     dest = folder / "vcom.pit"
+    print("已确认唯一的 04E8:685D 设备。正在通过 samloader VCOM 读取 PIT…", flush=True)
     subprocess.run([binary, "--usb-backend", "vcom", "dump-pit", "--no-reboot",
                     "--output", dest], check=True)
     raw, data = device_pit(dest)
