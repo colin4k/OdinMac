@@ -2,7 +2,7 @@ import Foundation
 
 struct PITEntry {
     var binaryType: UInt32    // 0=PDA, 1=Phone, 2=CSC, 3=CP
-    var deviceType: UInt32    // 0=OneNAND, 1=File, 2=MMC, 3=All
+    var deviceType: UInt32    // 0=OneNAND, 1=File, 2=MMC, 3=All, 8=UFS
     var identifier: UInt32
     var attributes: UInt32
     var updateAttributes: UInt32
@@ -30,6 +30,41 @@ struct PITTable {
     static let kEntrySize: Int = 132
 
     var isValid: Bool { magicNumber == PITTable.kMagicNumber }
+}
+
+extension PITTable {
+    // This is a display and ambiguity key only. Never use it to choose a target.
+    static func imageKey(_ file: String) -> String {
+        var key = file.lowercased()
+        for suffix in [".lz4", ".ext4"] where key.hasSuffix(suffix) {
+            key.removeLast(suffix.count)
+        }
+        return key
+    }
+
+    var ambiguousImages: [String: [PITEntry]] {
+        let named = entries.filter { !$0.flashFileName.isEmpty }
+        return Dictionary(grouping: named, by: { Self.imageKey($0.flashFileName) })
+            .filter { $0.value.count > 1 }
+    }
+
+    // Neither a repeated name nor a raw offset is an alias for an identifier.
+    static func mappingBlocker(_ images: [String], table: PITTable?) -> String? {
+        let keys = Set(images.map(Self.imageKey))
+        guard let table = table else {
+            let bootFiles = keys.intersection(["xbl.elf", "xbl_config.elf"])
+            guard !bootFiles.isEmpty else { return nil }
+            return "Cannot check ambiguous XBL targets without a firmware PIT. Stopped before transfer."
+        }
+        let groups = table.ambiguousImages
+        let messages = keys.sorted().compactMap { key -> String? in
+            guard let entries = groups[key] else { return nil }
+            let ids = entries.map { "ID \($0.identifier) (offset \($0.fileOffset))" }
+            return "\(key) → " + ids.joined(separator: ", ")
+        }
+        guard !messages.isEmpty else { return nil }
+        return "Multiple PIT targets. No target selected. " + messages.joined(separator: " • ")
+    }
 }
 
 enum PITParseError: LocalizedError {

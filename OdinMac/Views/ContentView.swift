@@ -3,6 +3,9 @@ import AppKit
 
 struct ContentView: View {
     @EnvironmentObject var vm: FlashViewModel
+    @OdinViewState private var offlinePIT: PITTable? = nil
+    @OdinViewState private var offlineMessage = ""
+    @OdinViewState private var onlyRepeated = false
     @OdinViewState private var selectedTab = 0
     @OdinViewState private var showSetup = false
     @AppStorage("odinmac.setupDismissed") private var setupDismissed = false
@@ -289,31 +292,61 @@ struct ContentView: View {
 
     // MARK: - PIT panel
 
+    // Offline display is local to this view. It is never fed to the flasher.
+    private func openPIT() {
+        let picker = NSOpenPanel()
+        picker.allowsMultipleSelection = false
+        picker.canChooseDirectories = false
+        picker.prompt = "Inspect PIT"
+        guard picker.runModal() == .OK, let url = picker.url else { return }
+        do {
+            let info = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+            guard info.isRegularFile == true, let size = info.fileSize, size <= 1_048_576 else {
+                throw PITParseError.invalidEntry
+            }
+            let table = try PITParser.parse(Data(contentsOf: url))
+            offlinePIT = table
+            offlineMessage = "\(url.lastPathComponent) • \(table.entryCount) entries • display only"
+            onlyRepeated = !table.ambiguousImages.isEmpty
+        } catch {
+            offlinePIT = nil
+            onlyRepeated = false
+            offlineMessage = "Cannot open PIT • " + error.localizedDescription
+        }
+    }
+
     private var pitPanel: some View {
         VStack(spacing: 8) {
             HStack {
-                Button("Test CDC handshake") { vm.probe(read: false) }
-                    .disabled(vm.transport == .legacy)
-                Button("Read PIT") { vm.probe(read: true) }.buttonStyle(.borderedProminent)
-                Button("Export PIT…") { vm.savePIT() }.disabled(vm.pitBytes == nil)
-                if vm.probing { ProgressView().controlSize(.small) }
+                Button("Open PIT…") { openPIT() }
+                if offlinePIT != nil {
+                    Button("Close file") { offlinePIT = nil; offlineMessage = ""; onlyRepeated = false }
+                } else {
+                    Button("Test CDC handshake") { offlineMessage = ""; vm.probe(read: false) }
+                        .disabled(vm.transport == .legacy || !vm.heimdallAvailable)
+                    Button("Read PIT") { offlineMessage = ""; onlyRepeated = false; vm.probe(read: true) }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!vm.heimdallAvailable)
+                    Button("Export PIT…") { vm.savePIT() }.disabled(vm.pitBytes == nil)
+                    if vm.probing { ProgressView().controlSize(.small) }
+                }
                 Spacer()
-                Text(vm.devicePIT == nil ? "No device PIT" : "Device PIT")
+                Text(offlinePIT != nil ? "Offline file" : (vm.devicePIT == nil ? "No device PIT" : "Device PIT"))
                     .font(.caption).foregroundColor(.secondary)
             }
-            .disabled(vm.isFlashing || vm.probing || !vm.heimdallAvailable)
+            .disabled(vm.isFlashing || vm.probing)
             .padding(.horizontal, 14).padding(.top, 10)
-            Text(vm.probeStatus).font(.caption).textSelection(.enabled)
-            if let pit = vm.devicePIT { pitTableView(pit) }
+            Text(offlineMessage.isEmpty ? vm.probeStatus : offlineMessage)
+                .font(.caption).textSelection(.enabled)
+            if let pit = offlinePIT ?? vm.devicePIT { pitTableView(pit) }
             else if let pit = vm.flasher.pitTable {
                 Text("Firmware PIT • local mapping only").foregroundColor(.orange)
                 pitTableView(pit)
             } else {
                 VStack(spacing: 8) {
                     Image(systemName: "tablecells").font(.system(size: 32)).foregroundColor(.gray.opacity(0.3))
-                    Text("PIT table not yet loaded").font(.system(size: 12)).foregroundColor(.gray.opacity(0.5))
-                    Text("Read PIT includes its own handshake. Start from a fresh Download Mode session.")
-                        .font(.system(size: 10)).foregroundColor(.gray.opacity(0.3))
+                    Text("Open a saved PIT or read a device in a fresh Download Mode session.")
+                        .font(.caption).foregroundColor(.secondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -321,31 +354,50 @@ struct ContentView: View {
     }
 
     private func pitTableView(_ pit: PITTable) -> some View {
-        ScrollView {
-            VStack(spacing: 0) {
-                pitHeaderRow
-                ForEach(Array(pit.entries.enumerated()), id: \.offset) { _, e in pitEntryRow(e) }
+        let groups = pit.ambiguousImages
+        let filtered = onlyRepeated && !groups.isEmpty
+        return VStack(spacing: 4) {
+            if !groups.isEmpty {
+                HStack {
+                    Toggle("Repeated image names only (\(groups.count))", isOn: $onlyRepeated)
+                    Spacer()
+                    Text("Multiple targets • FileOffset is a raw field, not a target selector.")
+                        .font(.caption).foregroundColor(.orange)
+                }.padding(.horizontal, 8)
             }
-        }
-        .padding(8)
+            ScrollView([.horizontal, .vertical]) {
+                VStack(alignment: .leading, spacing: 0) {
+                    pitHeaderRow
+                    ForEach(Array(pit.entries.enumerated()), id: \.offset) { index, e in
+                        let repeated = groups[PITTable.imageKey(e.flashFileName)] != nil
+                        if !filtered || repeated {
+                            pitEntryRow(index, e, repeated)
+                        }
+                    }
+                }
+            }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }.padding(8)
     }
 
     private var pitHeaderRow: some View {
         HStack(spacing: 0) {
-            pitCell("ID",    40, header: true);  pitCell("Name",       130, header: true)
-            pitCell("Flash", 130, header: true); pitCell("Blocks",     80, header: true)
-            pitCell("Type",  80, header: true);  Spacer()
-        }
-        .background(Color(red: 0.12, green: 0.12, blue: 0.16))
+            pitCell("#", 32, header: true); pitCell("ID", 48, header: true)
+            pitCell("Name", 150, header: true); pitCell("Flash file", 210, header: true)
+            pitCell("Device", 85, header: true); pitCell("Block / offset", 120, header: true)
+            pitCell("Blocks", 95, header: true); pitCell("FileOffset", 90, header: true)
+            pitCell("Attr", 65, header: true); pitCell("Update", 65, header: true)
+        }.background(Color(red: 0.12, green: 0.12, blue: 0.16))
     }
 
-    private func pitEntryRow(_ e: PITEntry) -> some View {
+    private func pitEntryRow(_ index: Int, _ e: PITEntry, _ repeated: Bool) -> some View {
         HStack(spacing: 0) {
-            pitCell("\(e.identifier)", 40); pitCell(e.partitionName, 130)
-            pitCell(e.flashFileName, 130); pitCell(String(e.blockCount), 80)
-            pitCell(deviceTypeLabel(e.deviceType), 80); Spacer()
+            pitCell(String(index), 32); pitCell(String(e.identifier), 48)
+            pitCell(e.partitionName, 150); pitCell(e.flashFileName, 210)
+            pitCell(deviceTypeLabel(e.deviceType), 85); pitCell(String(e.blockSizeOrOffset), 120)
+            pitCell(String(e.blockCount), 95); pitCell(String(e.fileOffset), 90)
+            pitCell(String(e.attributes), 65); pitCell(String(e.updateAttributes), 65)
         }
-        .background(Color(red: 0.09, green: 0.09, blue: 0.12))
+        .background(repeated ? Color.orange.opacity(0.12) : Color(red: 0.09, green: 0.09, blue: 0.12))
         .overlay(Divider().opacity(0.1), alignment: .bottom)
     }
 
@@ -358,7 +410,7 @@ struct ContentView: View {
     }
 
     private func deviceTypeLabel(_ t: UInt32) -> String {
-        switch t { case 0: "OneNAND"; case 1: "File"; case 2: "MMC"; case 3: "All"; default: "Unknown" }
+        switch t { case 0: "OneNAND"; case 1: "File"; case 2: "MMC"; case 3: "All"; case 8: "UFS (8)"; default: "Type \(t)" }
     }
 
     // MARK: - Progress bar

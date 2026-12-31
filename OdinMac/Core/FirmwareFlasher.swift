@@ -136,6 +136,9 @@ final class FirmwareFlasher: ObservableObject {
         }
         let table = try PITParser.parse(Data(contentsOf: reference))
         pitTable = table
+        if let reason = PITTable.mappingBlocker(images.map(\.lastPathComponent), table: table) {
+            throw FlashError.unsafePlan(reason)
+        }
         var args = [reference.path]
         var targets: [String] = []
         for url in images where url != reference {
@@ -238,12 +241,12 @@ final class FirmwareFlasher: ObservableObject {
         let lz4 = locateLZ4()
         log("lz4 tool: \(lz4?.path ?? "not found")", .info)
 
-        // Inform the user when a Magisk-patched archive only patches BOOT.
+        // The archive name alone does not establish which images it contains.
         let hasMagiskPatch = config.slots.contains {
             $0.fileURL?.lastPathComponent.lowercased().hasPrefix("magisk_patched") == true
         }
         if hasMagiskPatch {
-            log("Note: magisk_patched archives only contain a patched BOOT image. SYSTEM and other partitions are NOT included and will not be changed. Flash the full stock AP first if a system upgrade is also needed.", .info)
+            log("A Magisk-patched archive is selected. Its contents can differ from the stock AP package.", .warning)
         }
 
         state = .gettingDeviceInfo
@@ -259,6 +262,9 @@ final class FirmwareFlasher: ObservableObject {
             log("PIT: \(pit.entryCount) partitions.", .success)
             try Task.checkCancellation()
 
+            if let reason = PITTable.mappingBlocker(extractedFiles.map(\.lastPathComponent), table: pit) {
+                throw FlashError.unsafePlan(reason)
+            }
             var flashPlan = FlashPartitionPlan()
             var skipped: [String] = []
             for image in extractedFiles where image.pathExtension.lowercased() != "pit" {
@@ -283,6 +289,9 @@ final class FirmwareFlasher: ObservableObject {
             // each file to Heimdall as "--<filename> <path>". Heimdall downloads the
             // device PIT in the same session and maps every file by its PIT flash
             // filename, skipping anything the PIT does not define.
+            if let reason = PITTable.mappingBlocker(extractedFiles.map(\.lastPathComponent), table: nil) {
+                throw FlashError.unsafePlan(reason)
+            }
             log("No firmware PIT. Heimdall will map files using the device PIT in one session.")
             var files: [FlashPartition] = []
             for image in extractedFiles where image.pathExtension.lowercased() != "pit" {

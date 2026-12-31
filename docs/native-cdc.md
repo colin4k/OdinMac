@@ -68,6 +68,26 @@ python3 -B tools/probe/check_stock.py --dry-run "results/cdc-示例/device.pit" 
 
 先查看终端末尾的“离线预演结果”。退出码 3 表示原始严格检查仍有冲突，或离线预演发现异常。实际刷写仍要求 PIT 逐字节一致和唯一映射。这些诊断不会放宽 GUI 或 CDC 引擎的写入条件。
 
+## 同名 XBL 的处理
+
+在 **PIT → Open PIT…** 中选取已保存的 `device.pit`。离线文件只用于显示，不参与写入计划。若存在多个相同的镜像名，视图默认仅显示这些条目，可关闭筛选查看全表。此操作不需要平板。列 `#` 是从零开始的表内序号，`ID` 是分区标识。两者不可互换。
+
+本次 SM-T970 国行 DVK5 的记录如下。
+
+| FileOffset 原值 | XBL 的 ID | XBL_CONFIG 的 ID |
+|---|---:|---:|
+| 1 | 38 | 39 |
+| 2 | 40 | 41 |
+
+两组都有设备类型 8、属性 5 和更新属性 1。两组中相同名称的起始块和块数相同。它们可能属于不同的 UFS 逻辑单元。上述字段不能确定设备从哪一组启动，也不能证明下载模式会替另一组同步写入。
+
+### 实现对照与证据范围
+
+- [一份三星平台的 PIT 结构定义](https://github.com/exynos990-mainline/lk3rd/blob/b460741e3adeb1353e2d9597c39badc23467b4fe/lib/gpt/include/pit_format.h#L44-L52) 将条目内偏移 28 的字段标为 LUN。该实现来自另一个平台，没有给出 SM-T970 的写入规则。因此界面显示原始 FileOffset。
+- [samloader-rs 3.0.0 的查找函数](https://github.com/topjohnwu/samloader-rs/blob/f7cc0e4020e0f1cab00f89e5a4375eebf6c57ed2/pit/src/lib.rs#L313-L318) 采用文件名首个匹配。[其固件映射代码](https://github.com/topjohnwu/samloader-rs/blob/f7cc0e4020e0f1cab00f89e5a4375eebf6c57ed2/odin/src/flash.rs#L590-L630) 按分区 ID 去重。对这份 PIT 进行静态推演时，普通按文件名匹配会命中 38、39。这不能证明三星原厂工具会选择相同目标，更不能证明第二组应被忽略。
+- OdinMac 界面在 Native CDC 和 Legacy USB 路径均检查固件 PIT 的同名多目标。检测到冲突时列出候选，不发起固件传输。缺少固件 PIT 时，Legacy USB 也不会将上述两个 XBL 文件交由自动匹配。此限制在应用层实施，不改变独立 Heimdall 的命令行行为。
+- 若继续研究，需要同型号同固件的一次已有成功的原厂恢复记录，能明确关联镜像名和实际发送的目标 ID，或者可靠的设备端映射文档。仅有文件名的刷机日志无法区分两组。不要通过试写获取证据。
+
 ## 第一轮只读实测
 
 1. 确保没有进行中的刷写，断开其他三星设备。退出上一次串口会话，重新进入显示 Downloading… 的下载模式。

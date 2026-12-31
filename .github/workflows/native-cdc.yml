@@ -27,6 +27,11 @@ jobs:
           else
             echo "::notice::Standalone CLT unavailable. The full app build uses Xcode."
           fi
+      - name: Exercise PIT ambiguity checks without hardware
+        run: |
+          mkdir -p .build
+          xcrun --sdk macosx swiftc -parse-as-library OdinMac/Core/PITParser.swift tests/PITMappingTests.swift -o .build/pit-mapping-tests
+          .build/pit-mapping-tests
       - name: Check architecture and dependencies
         run: |
           test "$(uname -m)" = arm64
