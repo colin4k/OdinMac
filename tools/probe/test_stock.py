@@ -89,6 +89,91 @@ class Stock(unittest.TestCase):
         self.pack("BL",[("abl.img",b"stub"),("boot.img",b"stub")])
         self.assertTrue(self.check()["issues"])
 
+    def test_zero_extension(self):
+        self.pack("CSC",[("t970.pit",self.raw[:11512]),("cache.img",b"stub")])
+        report = self.check()
+        tail = report["pit_diff"]["regions"]["tail"]
+        self.assertEqual(tail["ranges"], [[11512, 16383]])
+        self.assertTrue(tail["only_extra_zero_bytes"])
+        self.assertEqual(tail["count"], 4872)
+        self.assertFalse(report["identical_bytes"])
+        self.assertTrue(report["issues"])
+
+    def test_hidden_bytes(self):
+        raw = bytearray(self.raw)
+        for i in (8, 9, 28+36+8, 28+68+18, 28+100+7, 16383):
+            raw[i] = 7
+        self.pit.write_bytes(raw)
+        report = self.check()
+        self.assertEqual(report["changed_entry_indices"], [])
+        regions = report["pit_diff"]["regions"]
+        self.assertEqual(regions["header"]["ranges"], [[8,9]])
+        self.assertEqual(regions["after_nul"]["count"],3)
+        self.assertEqual(regions["tail"]["count"],1)
+        self.assertFalse(regions["tail"]["only_extra_zero_bytes"])
+
+    def test_layout_change(self):
+        raw = bytearray(self.raw)
+        raw[4] = 86
+        raw[28+86*132:28+87*132] = bytes(132)
+        raw[28+36] = ord("Z")
+        self.pit.write_bytes(raw)
+        report = self.check()
+        self.assertEqual(report["changed_entry_indices"], [0,86])
+        self.assertEqual(set(report["pit_diff"]["regions"]), {"header","entry","layout"})
+
+    def conflict_fixture(self, image, name="vbmeta.img"):
+        # Fabricated candidate names, IDs and data. Do not use for a real device.
+        raw = bytearray(self.raw)
+        for i, part, file in [(3,"XBL_1","xbl.elf"), (4,"XBL_2","xbl.elf"),
+                              (5,"CFG_1","xbl_config.elf"), (6,"CFG_2","xbl_config.elf"),
+                              (61,"VBMETA","vbmeta.img")]:
+            struct.pack_into("<32s32s",raw,28+i*132+36,part.encode(),file.encode())
+        self.pit.write_bytes(raw)
+        self.pack("CSC",[("t970.pit",raw[:11512]),("cache.img",b"stub")])
+        self.pack("AP",[("boot.img",b"stub"),("vbmeta.img",b"test-vbmeta")])
+        self.pack("BL",[("abl.img",b"stub"),("xbl.elf.lz4",b"stub"),
+                        ("xbl_config.elf.lz4",b"stub"),(name,image)])
+        return self.check()
+
+    def test_multi_target_and_multi_source(self):
+        report = self.conflict_fixture(b"test-vbmeta")
+        self.assertTrue(report["vbmeta_identical"])
+        self.assertEqual({i["partition"] for i in report["mapped"]},{"BOOT","ABL","CACHE"})
+        conflicts = report["conflicts"]
+        self.assertEqual(len(conflicts),4)
+        self.assertEqual([i["slot"] for i in conflicts if i["file"]=="vbmeta.img"],["AP","BL"])
+        self.assertEqual([e["identifier"] for e in conflicts[1]["candidates"]],[8,9])
+        self.assertEqual(len(conflicts[2]["candidates"]),2)
+        self.assertEqual(conflicts[-1]["candidates"][0]["identifier"],66)
+        self.assertEqual(report["changed_entry_indices"],[])
+        self.assertFalse(report["identical_bytes"])
+        with patch("builtins.print"):
+            self.assertEqual(stock.main([str(self.pit),str(self.folder)]),3)
+
+    def test_different_vbmeta(self):
+        report = self.conflict_fixture(b"other-vbmeta")
+        self.assertFalse(report["vbmeta_identical"])
+        self.assertTrue(report["issues"])
+
+    def test_missing_decoder(self):
+        with patch("check_stock.shutil.which",return_value=None):
+            report = self.conflict_fixture(b"stub","vbmeta.img.lz4")
+        self.assertIsNone(report["vbmeta_identical"])
+        self.assertIn("error",report["vbmeta"][-1])
+
+    @unittest.skipUnless(stock.shutil.which("lz4"), "requires lz4")
+    def test_lz4_vbmeta(self):
+        frame = bytes.fromhex("04224d1868400b00000000000000580b000080746573742d76626d65746100000000")
+        report = self.conflict_fixture(frame,"vbmeta.img.lz4")
+        self.assertTrue(report["vbmeta_identical"])
+        v = report["vbmeta"][-1]
+        self.assertNotEqual(v["stored_sha256"],v["image_sha256"])
+        self.assertTrue(report["issues"])
+        with patch("check_stock.MAX_VBMETA", 8):
+            with self.assertRaises(stock.ProbeError):
+                stock.decode_lz4(frame)
+
     def test_unknown_image(self):
         self.pack("AP",[("boot.img",b"stub"), ("other.img",b"stub")])
         self.assertIn("other.img",self.check()["issues"][0])
