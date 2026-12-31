@@ -1,0 +1,26 @@
+name: T970 historical CSC integration
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/native-cdc-transport]
+    paths: ['tests/tgy_fus.py', '.github/workflows/tgy-fus.yml']
+permissions:
+  contents: read
+jobs:
+  csc-only:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify upstream 3.0.0 and check historical CSC availability
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          curl --proto '=https' -fsSL --retry 2 -o "$work/sam.zip" https://github.com/topjohnwu/samloader-rs/releases/download/3.0.0/samloader-v3.0.0-linux-x86_64.zip
+          echo "da8517eaef5934df3717c76c6b4e383b269b145e1adece43674eb93097ab769e  $work/sam.zip" | sha256sum -c -
+          unzip -p "$work/sam.zip" samloader > "$work/samloader"
+          chmod 700 "$work/samloader"
+          python3 -Bu tests/tgy_fus.py "$work/samloader"
