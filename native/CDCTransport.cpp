@@ -73,7 +73,9 @@ std::vector<std::string> CDCTransport::discover() {
 
 CDCTransport::~CDCTransport() { if (fd >= 0) close(fd); }
 
-bool CDCTransport::connect(const std::string &path) {
+bool CDCTransport::connect(const std::string &path, bool readOnly) {
+    traceHello = readOnly;
+    awaitingHello = true;
     fd = open(path.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK | O_NOFOLLOW);
     if (fd < 0) { perror("CDC open"); return false; }
     termios t;
@@ -92,13 +94,42 @@ bool CDCTransport::connect(const std::string &path) {
     if (cfsetspeed(&t, B115200) || tcsetattr(fd, TCSANOW, &t)) {
         perror("CDC termios"); return false;
     }
+    if (readOnly) {
+        // Mirror pySerial 3.5 open + the manual input/output reset sequence.
 #ifndef ODIN_CDC_PTY_TEST
-    int lines = TIOCM_DTR | TIOCM_RTS;
-    if (ioctl(fd, TIOCMBIS, &lines) < 0) { perror("CDC DTR/RTS"); return false; }
-    sleep(1);
+        int dtr = TIOCM_DTR, rts = TIOCM_RTS;
+        if (ioctl(fd, TIOCMBIS, &dtr) < 0) { perror("CDC DTR"); return false; }
+        if (ioctl(fd, TIOCMBIS, &rts) < 0) { perror("CDC RTS"); return false; }
 #endif
-    if (tcflush(fd, TCIOFLUSH)) { perror("CDC initial flush"); return false; }
+        if (tcflush(fd, TCIFLUSH)) { perror("CDC open input reset"); return false; }
+#ifndef ODIN_CDC_PTY_TEST
+        sleep(1);
+#endif
+        if (tcflush(fd, TCIFLUSH) || tcflush(fd, TCOFLUSH)) {
+            perror("CDC buffer reset"); return false;
+        }
+        puts("CDC read-only profile v2 (separate DTR/RTS and buffer resets)");
+    } else {
+#ifndef ODIN_CDC_PTY_TEST
+        int lines = TIOCM_DTR | TIOCM_RTS;
+        if (ioctl(fd, TIOCMBIS, &lines) < 0) { perror("CDC DTR/RTS"); return false; }
+        sleep(1);
+#endif
+        if (tcflush(fd, TCIOFLUSH)) { perror("CDC initial flush"); return false; }
+    }
     return true;
+}
+
+// Only query the driver after failure. A drained host queue is not a device ACK.
+void CDCTransport::reportQueues() const {
+    int rx = 0, tx = -1, lines = 0;
+    if (ioctl(fd, FIONREAD, &rx) < 0) rx = -1;
+#ifdef TIOCOUTQ
+    if (ioctl(fd, TIOCOUTQ, &tx) < 0) tx = -1;
+#endif
+    bool known = ioctl(fd, TIOCMGET, &lines) == 0;
+    fprintf(stderr, "CDC host queues RX=%d TX=%d DTR=%d RTS=%d (-1 unavailable)\n",
+            rx, tx, known ? !!(lines & TIOCM_DTR) : -1, known ? !!(lines & TIOCM_RTS) : -1);
 }
 
 bool CDCTransport::quiet() const {
@@ -112,10 +143,22 @@ bool CDCTransport::quiet() const {
 
 // POSIX stream, no synthetic bytes for libusb zero-length transfers.
 // A single monotonic deadline per frame, including partial reads and writes.
-bool CDCTransport::transfer(unsigned char *data, int size, int timeout, bool tx) const {
+bool CDCTransport::transfer(unsigned char *data, int size, int timeout, bool tx, bool hello) const {
     using namespace std::chrono;
-    const auto end = steady_clock::now() + milliseconds(timeout);
+    const auto start = steady_clock::now();
+    const auto end = start + milliseconds(timeout);
     int done = 0;
+    auto report = [&]() {
+        if (!hello) return;
+        long long ms = duration_cast<milliseconds>(steady_clock::now() - start).count();
+        fprintf(stderr, "CDC hello %s %d/%d bytes in %lld ms", tx ? "TX" : "RX", done, size, ms);
+        if (!tx && done > 0) {
+            fprintf(stderr, " hex=");
+            for (int i=0; i<done; ++i) fprintf(stderr, "%02x", data[i]);
+        }
+        fprintf(stderr, "\n");
+        if (done < size) reportQueues();
+    };
     while (done < size) {
         auto left = duration_cast<milliseconds>(end - steady_clock::now()).count();
         fd_set fds;
@@ -127,26 +170,37 @@ bool CDCTransport::transfer(unsigned char *data, int size, int timeout, bool tx)
         int n = left > 0 ? select(fd+1, tx ? nullptr : &fds, tx ? &fds : nullptr, nullptr, &limit) : 0;
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) {
+            if (n < 0) perror("CDC select");
+            report();
             fprintf(stderr,"CDC %s %s (%d/%d bytes)\n",tx ? "TX" : "RX",
-                    n == 0 ? "timeout" : "disconnected", done, size);
+                    n == 0 ? "timeout" : "select failed", done, size);
             return false;
         }
         ssize_t count = tx ? write(fd, data+done, size-done) : read(fd, data+done, size-done);
         if (count < 0 && (errno == EINTR || errno == EAGAIN)) continue;
-        if (count <= 0) { fprintf(stderr,"CDC I/O stopped at %d/%d\n",done,size); return false; }
+        if (count <= 0) {
+            if (count < 0) perror(tx ? "CDC write" : "CDC read");
+            report();
+            fprintf(stderr,"CDC I/O stopped at %d/%d\n",done,size);
+            return false;
+        }
         done += (int)count;
     }
+    report();
     return true;
 }
 
 bool CDCTransport::send(unsigned char *data, int n, int timeout) const {
     if (!n) return true;
-    return (n == 4 || quiet()) && transfer(data, n, timeout < 10000 ? 10000 : timeout, true);
+    return (n == 4 || quiet()) && transfer(data, n, timeout < 10000 ? 10000 : timeout, true, traceHello && n == 4 && !memcmp(data, "ODIN", 4));
 }
 
-int CDCTransport::receive(unsigned char *data, int n, int timeout) const {
+int CDCTransport::receive(unsigned char *data, int n, int timeout) {
     if (!n) return 0;
-    const int deadline = n == 4 ? 5000 : (timeout < 10000 ? 10000 : timeout);
-    if (!transfer(data, n, deadline, false)) return -1;
+    // A PIT may also end in a four-byte fragment. Only the first read is LOKE.
+    const bool hello = n == 4 && awaitingHello;
+    awaitingHello = false;
+    const int deadline = hello ? 5000 : (timeout < 10000 ? 10000 : timeout);
+    if (!transfer(data, n, deadline, false, traceHello && hello)) return -1;
     return n;
 }

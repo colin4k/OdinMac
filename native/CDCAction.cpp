@@ -155,11 +155,14 @@ int Heimdall::RunCDC(int argc, char **argv) {
     if (mode == "detect") { puts("CDC OK detect"); return 0; }
 
     CDCTransport port;
-    if (!port.connect(ports[0])) return fail("Cannot open serial port.");
+    if (!port.connect(ports[0], !writeMode)) return fail("Cannot open serial port.");
     if (CDCTransport::discover() != ports) return fail("USB device changed while opening.");
     BridgeManager bridge(true, &port);
-    if (bridge.Initialise(false) != BridgeManager::kInitialiseSucceeded)
+    if (bridge.Initialise(false) != BridgeManager::kInitialiseSucceeded) {
+        if (CDCTransport::discover() != ports)
+            return fail("Port disappeared or changed during handshake. Check USB connection.");
         return fail("No LOKE. Re-enter Download Mode before testing again.");
+    }
     puts("CDC ODIN -> LOKE");
     if (!port.quiet()) return fail("Extra data after handshake.");
     if (mode != "handshake") {

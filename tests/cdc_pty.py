@@ -44,8 +44,8 @@ class Native(unittest.TestCase):
         if self.p.poll() is None: self.p.kill()
         self.p.communicate()
 
-    def finish(self,success=True):
-        out = self.p.communicate(timeout=5)[0].decode()
+    def finish(self,success=True,timeout=5):
+        out = self.p.communicate(timeout=timeout)[0].decode()
         self.assertEqual(self.p.returncode==0,success,out)
         if success: self.assertIn("CDC OK",out)
         self.assertFalse(select.select([self.master],[],[],.02)[0],out)
@@ -78,6 +78,34 @@ class Native(unittest.TestCase):
         self.start("handshake")
         self.step(b"ODIN",b"LOKE")
         self.finish()
+
+    def test_no_loke(self):
+        self.start("download-pit",self.out)
+        self.step(b"ODIN", b"")
+        out = self.finish(False, timeout=8)
+        self.assertIn("CDC hello TX 4/4", out)
+        self.assertIn("CDC hello RX 0/4", out)
+        self.assertIn("CDC host queues RX=", out)
+        self.assertFalse(self.out.exists())
+
+    def test_partial_loke(self):
+        self.start("download-pit",self.out)
+        self.step(b"ODIN", b"LO")
+        out = self.finish(False, timeout=8)
+        self.assertIn("CDC hello RX 2/4", out)
+        self.assertIn("hex=4c4f", out)
+        self.assertFalse(self.out.exists())
+
+    def test_four_byte_pit_tail(self):
+        self.start("download-pit",self.out)
+        self.begin()
+        raw = table()[:4004]
+        self.dump(raw)
+        self.step(frame(103,0),ack(103))
+        out = self.finish()
+        self.assertEqual(out.count("CDC hello RX"), 1)
+        self.assertIn("hex=4c4f4b45", out)
+        self.assertEqual(self.out.read_bytes(),raw)
 
     def test_wrong_hello(self):
         self.start("download-pit",self.out)
