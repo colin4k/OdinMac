@@ -1,6 +1,10 @@
 import SwiftUI
 import AppKit
 
+// The macOS 27 SDK resolves the bare State attribute to a compiler macro.
+// Name the wrapper type explicitly so CLT builds need no SwiftUIMacros plugin.
+typealias OdinViewState<Value> = SwiftUI.State<Value>
+
 enum WindowMetrics {
     static let size = NSSize(width: 1296, height: 888)
 }

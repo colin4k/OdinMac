@@ -11,6 +11,22 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+      - name: Check SwiftUI compatibility with standalone Command Line Tools
+        run: |
+          if git grep -nE '^[[:space:]]*@State([^[:alnum:]_]|$)' -- 'OdinMac/*.swift'; then
+            echo 'Use @OdinViewState for CLT compatibility on macOS 27.'
+            exit 1
+          fi
+          if [[ -x /Library/Developer/CommandLineTools/usr/bin/swiftc ]]; then
+            export DEVELOPER_DIR=/Library/Developer/CommandLineTools
+            sdk="$(xcrun --sdk macosx --show-sdk-path)"
+            echo "Checking Swift sources against $sdk"
+            xcrun --sdk macosx swiftc -typecheck -parse-as-library -module-name OdinMac \
+              -target arm64-apple-macosx13.0 -sdk "$sdk" \
+              OdinMac/*.swift OdinMac/Core/*.swift OdinMac/Models/*.swift OdinMac/Views/*.swift
+          else
+            echo "::notice::Standalone CLT unavailable. The full app build uses Xcode."
+          fi
       - name: Check architecture and dependencies
         run: |
           test "$(uname -m)" = arm64

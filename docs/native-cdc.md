@@ -16,6 +16,12 @@ open OdinMac.app
 
 构建需要 Xcode Command Line Tools。脚本从指定的上游版本构建 Heimdall，依次应用四个补丁，链接原生 CDC 和 libusb。新引擎在 `.build/cdc-engine`，打包时检查接口版本。仓库原有的 `vendor/heimdall/heimdall` 和旧安装不含本分支的 CDC 功能。
 
+### macOS 27 构建排错
+
+如果旧版在 `@State` 处提示 `SwiftUIMacros.StateMacro` 缺失，请在功能分支执行 `git pull --ff-only`，然后重新运行 `./build.sh`。当前视图使用 `@OdinViewState` 指定 SwiftUI 的状态属性包装器。脚本通过 `xcrun` 选用同一开发目录下的 macOS SDK 和 Swift 编译器，无需全局切换 Xcode。已成功构建且未过期的 CDC 引擎会复用。
+
+若暂时只想验证设备识别，请退出 OdinMac 和其他串口程序，使用 `./.build/cdc-engine/heimdall cdc detect`。该命令只查询系统设备列表，不打开串口。
+
 ## 第一轮只读实测
 
 1. 确保没有进行中的刷写，断开其他三星设备。退出上一次串口会话，重新进入显示 Downloading… 的下载模式。

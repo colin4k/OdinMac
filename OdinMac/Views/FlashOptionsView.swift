@@ -28,7 +28,7 @@ struct FlashOptionsView: View {
         }
     }
 
-    @State private var pendingDanger: DangerOption? = nil
+    @OdinViewState private var pendingDanger: DangerOption? = nil
 
     var body: some View {
         HStack(spacing: 18) {

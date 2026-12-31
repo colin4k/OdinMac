@@ -7,7 +7,7 @@ struct PartitionRowView: View {
     let onFilePicked: (URL) -> Void
     let onClear: () -> Void
 
-    @State private var isTargeted = false
+    @OdinViewState private var isTargeted = false
 
     private var hasError: Bool { slot.fileError != nil }
 

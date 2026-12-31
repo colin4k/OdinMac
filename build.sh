@@ -3,13 +3,18 @@
 # Works without full Xcode (only CommandLineTools required).
 #
 # OdinMac is a native SwiftUI front-end; all device communication is handled by
-# the bundled Heimdall engine (vendor/heimdall/heimdall). See scripts/build-heimdall.sh.
+# the bundled Heimdall engine (.build/cdc-engine/heimdall). See scripts/build-heimdall.sh.
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
 
-SDK=$(xcrun --show-sdk-path)
+# Resolve both tools from the same active developer directory, even when a
+# standalone Swift installation appears earlier on PATH.
+SDK="$(xcrun --sdk macosx --show-sdk-path)"
+SWIFTC="$(xcrun --sdk macosx --find swiftc)"
+echo "==> Swift compiler: $SWIFTC"
+echo "==> macOS SDK: $SDK"
 TARGET="arm64-apple-macosx13.0"
 BUILD_DIR=".build/odinmac"
 APP_BUNDLE="OdinMac.app"
@@ -32,7 +37,7 @@ if [ ! -x "$HEIMDALL_BIN" ]; then
 fi
 
 echo "==> Compiling & linking Swift sources..."
-swiftc \
+"$SWIFTC" \
   OdinMac/OdinMacApp.swift \
   OdinMac/Models/LogEntry.swift \
   OdinMac/Models/DeviceInfo.swift \

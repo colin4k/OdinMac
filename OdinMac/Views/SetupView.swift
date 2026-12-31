@@ -26,11 +26,11 @@ struct SetupView: View {
     let heimdallAvailable: Bool
     var onDismiss: (() -> Void)? = nil
 
-    @State private var tools: [SetupTool] = []
-    @State private var permissions: [SetupPermission] = []
-    @State private var installing: String? = nil
-    @State private var installLog = ""
-    @State private var brewPath: String? = nil
+    @OdinViewState private var tools: [SetupTool] = []
+    @OdinViewState private var permissions: [SetupPermission] = []
+    @OdinViewState private var installing: String? = nil
+    @OdinViewState private var installLog = ""
+    @OdinViewState private var brewPath: String? = nil
 
     private var allRequiredAvailable: Bool {
         tools.filter { $0.isRequired }.allSatisfy { $0.isAvailable }

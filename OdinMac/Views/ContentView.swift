@@ -3,8 +3,8 @@ import AppKit
 
 struct ContentView: View {
     @EnvironmentObject var vm: FlashViewModel
-    @State private var selectedTab = 0
-    @State private var showSetup = false
+    @OdinViewState private var selectedTab = 0
+    @OdinViewState private var showSetup = false
     @AppStorage("odinmac.setupDismissed") private var setupDismissed = false
 
     var body: some View {

@@ -3,7 +3,7 @@ import AppKit
 
 struct LogView: View {
     let entries: [LogEntry]
-    @State private var autoScroll = true
+    @OdinViewState private var autoScroll = true
 
     var body: some View {
         VStack(spacing: 0) {
