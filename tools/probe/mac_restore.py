@@ -1,6 +1,9 @@
 """Mac read-only recovery checks for SM-T970 CHN DVK5. No flash subcommand."""
 import argparse
 import hashlib
+import os
+import plistlib
+from xml.parsers.expat import ExpatError
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
@@ -10,21 +13,48 @@ import tempfile
 import zipfile
 
 from check_stock import PREFIX, device_pit, firmware_dir, stock_files
-from odin_probe import ProbeError, serial_modules
+from odin_probe import ProbeError
 
 URL = ("https://github.com/topjohnwu/samloader-rs/releases/download/3.0.0/"
        "samloader-v3.0.0-macos-universal.zip")
 SHA256 = "1a4f165205556ba0ae118801efc94f64dc6372749a0e487e882388683fdf69d2"
 
 
-def engine(folder):
+def release_zip(folder, cache):
+    # Cache only the verified release archive, never run a persistent executable.
+    # Copy into this private directory before checking and using the same bytes.
     archive = folder / "samloader.zip"
-    binary = folder / "samloader"
+    if cache is not None:
+        try:
+            if cache.is_file() and cache.stat().st_size < 128 * 1024**2:
+                blob = cache.read_bytes()
+                if hashlib.sha256(blob).hexdigest() == SHA256:
+                    archive.write_bytes(blob)
+                    print("已验证本地 samloader-rs 3.0.0 发行包。")
+                    return archive
+        except OSError:
+            pass
     print("下载 samloader-rs 3.0.0 macOS Universal 并验证 SHA-256…", flush=True)
     subprocess.run(["/usr/bin/curl", "-q", "-fsSL", "--proto", "=https", "--retry", "2",
                     "--max-time", "150", "-o", archive, URL], check=True)
-    if hashlib.sha256(archive.read_bytes()).hexdigest() != SHA256:
+    blob = archive.read_bytes()
+    if hashlib.sha256(blob).hexdigest() != SHA256:
         raise ProbeError("发行包 SHA-256 不符，拒绝执行。")
+    if cache is not None:
+        try:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=cache.parent) as tmp:
+                part = Path(tmp) / "verified.zip"
+                part.write_bytes(blob)
+                os.replace(part, cache)
+        except OSError:
+            print("无法缓存发行包，本次继续使用已验证的临时副本。")
+    return archive
+
+
+def engine(folder, cache=None):
+    archive = release_zip(folder, cache)
+    binary = folder / "samloader"
     with zipfile.ZipFile(archive) as z:
         binary.write_bytes(z.read("samloader"))
     binary.chmod(0o700)
@@ -108,17 +138,37 @@ def offline(binary, pit, files, entries):
     compare(files, entries)
 
 
-def check_ports(ports):
-    matches = [p for p in ports if p.vid == 0x04e8 and p.pid in (0x6601, 0x685d, 0x68c3)]
-    if len(matches) != 1 or matches[0].pid != 0x685d:
-        raise ProbeError("请仅连接一台处于 Download Mode 的 04E8:685D 平板。")
+def usb_devices():
+    # IOUSB is a physical device tree. Do not count a device repeatedly via
+    # recursive IOService class matches or count both its tty and cu nodes.
+    raw = subprocess.check_output(["/usr/sbin/ioreg", "-a", "-p", "IOUSB", "-l", "-w", "0"])
+    try:
+        nodes = plistlib.loads(raw)
+    except (plistlib.InvalidFileException, ValueError, ExpatError) as exc:
+        raise ProbeError("无法读取 macOS USB 设备树，未连接串口。") from exc
+    if not isinstance(nodes, list):
+        raise ProbeError("无法识别 macOS USB 设备树。")
+    result = []
+    while nodes:
+        node = nodes.pop()
+        if not isinstance(node, dict) or not isinstance(node.get("IORegistryEntryChildren", []), list):
+            raise ProbeError("macOS USB 节点结构异常。")
+        if "idVendor" in node and "idProduct" in node:
+            result.append((node["idVendor"], node["idProduct"]))
+        nodes.extend(node.get("IORegistryEntryChildren", []))
+    return result
+
+
+def check_devices(devices):
+    matches = [pid for vid, pid in devices if vid == 0x04e8 and pid in (0x6601, 0x685d, 0x68c3)]
+    if matches != [0x685d]:
+        raise ProbeError(f"发现 {len(matches)} 台兼容下载设备。请仅连接一台处于 Download Mode 的 04E8:685D 平板。")
 
 
 def live(binary, folder, expected):
-    _, ports = serial_modules()
-    input("退出其他串口程序。确认无写入任务后，重新进入 Download Mode，直连 Mac，"
+    input("退出其他串口程序。在没有写入任务时，确认平板直连 Mac 且已进入全新的 Download Mode。"
           "看到 Downloading 等 3 秒再回车。不要预先握手。")
-    check_ports(ports.comports())
+    check_devices(usb_devices())
     dest = folder / "vcom.pit"
     subprocess.run([binary, "--usb-backend", "vcom", "dump-pit", "--no-reboot",
                     "--output", dest], check=True)
@@ -128,27 +178,42 @@ def live(binary, folder, expected):
     print("VCOM 读取与原生 CDC 完全一致，SHA-256", data["sha256"])
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("pit", type=Path)
-    parser.add_argument("firmware")
-    parser.add_argument("--vcom", action="store_true", help="另开只读会话比对真机 PIT")
-    args = parser.parse_args()
-    if sys.platform != "darwin":
-        raise ProbeError("此入口只使用 macOS 发行包。")
-    raw, data = device_pit(args.pit.resolve())
-    directory = firmware_dir(args.firmware)
+def recovery_files(path):
+    directory = firmware_dir(path)
     files = stock_files(directory)
     homes = [p for p in directory.glob("HOME_" + PREFIX["CSC"] + "*.tar.md5")
              if p.is_file() and not p.is_symlink() and "magisk" not in p.name.lower()]
     if len(homes) != 1:
         raise ProbeError("需要唯一的原版 HOME_CSC_CHN_T970CHN2DVK5_*.tar.md5")
     files["HOME_CSC"] = homes[0]
+    return files
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("pit", type=Path)
+    parser.add_argument("firmware", nargs="?")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--vcom", action="store_true", help="固件检查后另开只读会话比对真机 PIT")
+    mode.add_argument("--vcom-only", action="store_true", help="只比对真机 PIT，不读取固件包")
+    args = parser.parse_args()
+    if args.vcom_only and args.firmware is not None:
+        parser.error("--vcom-only 只需设备 PIT，不接受固件目录。")
+    if not args.vcom_only and args.firmware is None:
+        parser.error("请指定固件目录，或使用 --vcom-only 仅比对设备 PIT。")
+    if sys.platform != "darwin":
+        raise ProbeError("此入口只使用 macOS 发行包。")
+    raw, data = device_pit(args.pit.resolve())
+    files = None if args.vcom_only else recovery_files(args.firmware)
+    cache = Path(__file__).resolve().parents[2] / ".build" / URL.split("/")[-1]
     with tempfile.TemporaryDirectory(prefix="odinmac-") as tmp:
         folder = Path(tmp)
-        binary = engine(folder)
-        offline(binary, args.pit.resolve(), files, data["entries"])
-        if args.vcom:
+        binary = engine(folder, cache)
+        if files is not None:
+            offline(binary, args.pit.resolve(), files, data["entries"])
+        else:
+            print("仅比对 VCOM 与已保存的设备 PIT。本次不检查固件。")
+        if args.vcom or args.vcom_only:
             live(binary, folder, raw)
     print("只读检查结束。没有刷写，未验证签名、防回滚、容量或 XBL 副本。")
 

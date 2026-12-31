@@ -142,9 +142,15 @@ python3 -B tools/probe/mac_restore.py /path/to/device.pit /path/to/t970-firmware
 ```
 
 - 固件目录需保留完整的 AP、BL、CSC、HOME_CSC 四个原版 tar.md5。两个 CSC 分开分析。不会修改或解压到固件目录。
-- 脚本下载 [samloader-rs 3.0.0](https://github.com/topjohnwu/samloader-rs/releases/tag/3.0.0) 的 macOS Universal ZIP，按固定 SHA-256 校验，再检查可执行文件签名完整性。在临时目录执行，退出后清理。需要联网下载工具，固件检查在本机完成。发行包使用临时签名，不代表三星认证。
+- 脚本下载 [samloader-rs 3.0.0](https://github.com/topjohnwu/samloader-rs/releases/tag/3.0.0) 的 macOS Universal ZIP，按固定 SHA-256 校验，再检查可执行文件签名完整性。在临时目录执行，退出后清理。只在仓库 .build 下缓存已核验的发行包 ZIP，每次使用前重新检查 SHA-256。首次下载需要联网，固件检查在本机完成。发行包使用临时签名，不代表三星认证。
 - 通过实际 CLI 的 `print-pit --file` 对照所有条目的 ID、分区名和文件名，调用 `verify-md5` 检查全部原版包。随后由 Python 根据上游文件名规则估算候选 ID，比较两种组合可能提交的目标。比较不涵盖同名镜像内容、容量、厂商签名、设备防回滚或引导副本状态。
-- 如需测试第二引擎的串口连接，使用已装 pyserial 的 Python 并追加 `--vcom`。出现提示后，在没有写入任务时重新进入下载模式，只连接一台平板。脚本只运行一次 `dump-pit --no-reboot` 并逐字节核对已存的设备 PIT。VCOM 使用上游自己的串口初始化，不能从原生 CDC 的成功推断 VCOM 也能成功。超时后停止，不自动重试或切换。再次通信前重新进入下载模式。
+- 如需测试第二引擎的串口连接，在完整检查命令后追加 `--vcom`。出现提示后，在没有写入任务时重新进入下载模式，只连接一台平板。脚本只运行一次 `dump-pit --no-reboot` 并逐字节核对已存的设备 PIT。VCOM 使用上游自己的串口初始化，不能从原生 CDC 的成功推断 VCOM 也能成功。超时后停止，不自动重试或切换。再次通信前重新进入下载模式。
+
+如果已经完成固件检查，可独立运行以下命令。它只比较设备 PIT，不读取固件，也不授权写入。旧版没有缓存，升级后需重新下载一次工具。两个 VCOM 入口均由 macOS 自带的 ioreg 确认只有一台匹配的 USB 设备，再由 samloader 自行打开串口，无需安装 pyserial。独立 Python Probe 的依赖保持不变。
+
+```bash
+python3 -B tools/probe/mac_restore.py --vcom-only /path/to/device.pit
+```
 
 ### 为什么不能直接使用普通 CSC 试刷
 

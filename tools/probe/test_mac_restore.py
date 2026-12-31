@@ -2,7 +2,7 @@
 import hashlib
 import os
 import sys
-from types import SimpleNamespace
+import plistlib
 from unittest.mock import patch
 import unittest
 
@@ -48,20 +48,70 @@ class Recovery(unittest.TestCase):
         with self.assertRaises(mac.ProbeError):
             mac.project(packages + [([], [], [{"other"}])], [])
 
-    def test_port_guard(self):
-        good = SimpleNamespace(vid=0x04e8, pid=0x685d)
-        other = SimpleNamespace(vid=0x04e8, pid=0x6601)
-        mac.check_ports([good])
-        for ports in ([], [good,good], [other], [good,other]):
+    @patch("mac_restore.subprocess.check_output")
+    def test_ioreg(self, output):
+        child = {"idVendor":1256, "idProduct":26717}
+        hub = {"idVendor":0x043e, "idProduct":0x9a39, "IORegistryEntryChildren":[child]}
+        output.return_value = plistlib.dumps([{"IORegistryEntryChildren":[hub]}])
+        self.assertEqual(mac.usb_devices(), [(0x043e,0x9a39), (0x04e8,0x685d)])
+        output.assert_called_once_with(["/usr/sbin/ioreg", "-a", "-p", "IOUSB", "-l", "-w", "0"])
+        for bad in (b"bad", plistlib.dumps({}), plistlib.dumps([{"IORegistryEntryChildren":"bad"}])):
+            output.return_value = bad
             with self.assertRaises(mac.ProbeError):
-                mac.check_ports(ports)
+                mac.usb_devices()
+
+    def test_device_guard(self):
+        good = (0x04e8, 0x685d)
+        other = (0x04e8, 0x6601)
+        mac.check_devices([good, (0x043e, 0x9a39)])
+        for devices in ([], [good,good], [other], [good,other], [good,(0x04e8,0x68c3)]):
+            with self.assertRaises(mac.ProbeError):
+                mac.check_devices(devices)
 
     @patch("builtins.input", return_value="")
-    @patch("mac_restore.serial_modules")
+    @patch("mac_restore.usb_devices", return_value=[])
     @patch("mac_restore.subprocess.run")
-    def test_live_only_dumps_no_reboot(self, run, modules, _):
-        ports = SimpleNamespace(comports=lambda: [SimpleNamespace(vid=0x04e8, pid=0x685d)])
-        modules.return_value = None, ports
+    def test_no_usb_no_dump(self, run, devices, _):
+        with self.assertRaises(mac.ProbeError):
+            mac.live("samloader", self.folder, self.raw)
+        run.assert_not_called()
+
+    @patch("sys.platform", "darwin")
+    @patch("mac_restore.live")
+    @patch("mac_restore.engine", return_value="samloader")
+    @patch("mac_restore.recovery_files")
+    @patch("mac_restore.offline")
+    def test_vcom_only(self, offline, files, engine, live):
+        with patch.object(sys, "argv", ["mac_restore.py", "--vcom-only", str(self.pit)]):
+            mac.main()
+        files.assert_not_called()
+        offline.assert_not_called()
+        engine.assert_called_once()
+        live.assert_called_once()
+        self.assertEqual(live.call_args.args[2], self.raw)
+
+    @patch("mac_restore.subprocess.run")
+    def test_cache_verified_before_reuse(self, run):
+        cache = self.folder / "cache" / "engine.zip"
+        blob = b"test archive"
+        def download(args, check):
+            self.assertTrue(check)
+            args[args.index("-o")+1].write_bytes(blob)
+        run.side_effect = download
+        with patch.object(mac, "SHA256", hashlib.sha256(blob).hexdigest()):
+            mac.release_zip(self.folder, cache)
+            self.assertEqual(cache.read_bytes(), blob)
+            self.assertEqual(mac.release_zip(self.folder, cache).read_bytes(), blob)
+            self.assertEqual(run.call_count, 1)
+            cache.write_bytes(b"damaged")
+            self.assertEqual(mac.release_zip(self.folder, cache).read_bytes(), blob)
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(cache.read_bytes(), blob)
+
+    @patch("builtins.input", return_value="")
+    @patch("mac_restore.usb_devices", return_value=[(0x04e8, 0x685d)])
+    @patch("mac_restore.subprocess.run")
+    def test_live_only_dumps_no_reboot(self, run, devices, _):
         dest = self.folder/"vcom.pit"
         def invoke(args, check):
             self.assertTrue(check)
