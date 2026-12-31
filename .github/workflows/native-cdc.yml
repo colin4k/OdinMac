@@ -60,3 +60,14 @@ jobs:
             releases/SHA256SUMS
           if-no-files-found: error
           retention-days: 14
+  samloader-routing:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check partition IDs and PIT operations with the pinned Rust mock
+        run: |
+          rustup update stable --no-self-update
+          RUSTUP_TOOLCHAIN=stable bash scripts/test-samloader-xbl.sh
